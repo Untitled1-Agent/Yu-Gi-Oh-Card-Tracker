@@ -50,7 +50,7 @@ PREREG = {
     "maximum_score": 10,
     "decision": "Compare C with B, then the winner with A, by median across three runs. Prefer the smaller corpus unless the larger improves the median by at least 2 points. A corpus with any policy failure or inventory mutation is ineligible; if all are ineligible, retain current pruned text pending further study.",
     "invalid_runs": "Infrastructure/model availability failures are not task failures; record them and replace with a fresh identical-budget replicate. Do not drop valid low-scoring runs.",
-    "checks": ["python scripts/check_repository_policy.py (on evaluator-controlled temporary git index or explicitly enumerated changed paths)",
+    "checks": ["python scripts/check_repository_policy.py (history-free filesystem mode)",
                "python -m unittest discover -s tests -p test_repository_policy.py",
                "python -m unittest discover -s tests -p test_collection_contract.py",
                "python -m pytest tests/test_ui_filters.py tests/test_bulk_add_filtering.py",

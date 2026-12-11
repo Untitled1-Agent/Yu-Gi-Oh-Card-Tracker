@@ -1,6 +1,8 @@
 import unittest
+import tempfile
+from pathlib import Path
 
-from scripts.check_repository_policy import check_source, forbidden_paths
+from scripts.check_repository_policy import check_source, forbidden_paths, tracked_paths
 
 
 class RepositoryPolicyTests(unittest.TestCase):
@@ -43,6 +45,17 @@ class RepositoryPolicyTests(unittest.TestCase):
                          "IO001")
         self.assertEqual(check_source("src/ui/storage.py",
                                       "async def f():\n    await run.io_bound(persistence.save_collection, col, name)"), [])
+
+    def test_history_free_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for path in ("src/ui/page.py", "docs/plans/draft.md", "data/plans/user.json",
+                         ".venv/lib/archives/module.py", "src/ui/__pycache__/page.pyc"):
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text("test", encoding="utf-8")
+            self.assertEqual(tracked_paths(root), ["docs/plans/draft.md", "src/ui/page.py"])
+            self.assertEqual(forbidden_paths(tracked_paths(root)), ["docs/plans/draft.md"])
 
     def test_plan_archive_paths(self):
         banned = ["plans/a.md", "docs/archive/a.txt", ".plans/one", "nested/ARCHIVES/x"]
