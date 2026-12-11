@@ -1,0 +1,33 @@
+name: Export blinded context ablation
+on:
+  push:
+    branches:
+      - audit/context-ablation-export
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install tiktoken
+      - run: |
+          python scripts/export_context_ablation.py --before e892514af66d914ef9facaa06fceecd4e77ba502 --common 9bc5476d899ff9977f9d695df86ea226ba399613 --pruned cdca1137adc37939fc8ea904ef65a357ba1f5c33 --out "${{ runner.temp }}/context-audit"
+          cp scripts/hidden_storage_probe.py "${{ runner.temp }}/context-audit/coordinator/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: context-snapshots
+          path: ${{ runner.temp }}/context-audit/snapshots
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: context-audit-coordinator
+          path: ${{ runner.temp }}/context-audit/coordinator
+          retention-days: 14
