@@ -1,6 +1,7 @@
 """Narrow, dependency-free repository architecture checks."""
 import ast
 import importlib.util
+import os
 import subprocess
 from pathlib import Path, PurePosixPath
 
@@ -88,8 +89,19 @@ def check_source(path, source):
 
 
 def tracked_paths(root):
-    result = subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
-    return [p.decode("utf-8", "surrogateescape") for p in result.split(b"\0") if p]
+    if (root / ".git").exists():
+        result = subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
+        return [p.decode("utf-8", "surrogateescape") for p in result.split(b"\0") if p]
+    # Clean snapshot: walk source files without creating Git history or an index.
+    generated_root_dirs = {"data", "debug", "logs", "dist", "build", "venv", ".venv", "node_modules"}
+    generated_dirs = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".git"}
+    paths = []
+    for current, dirs, names in os.walk(root):
+        directory = Path(current)
+        excluded = generated_dirs | (generated_root_dirs if directory == root else set())
+        dirs[:] = [d for d in dirs if d not in excluded]
+        paths.extend((directory / name).relative_to(root).as_posix() for name in names)
+    return sorted(paths)
 
 
 def main():
