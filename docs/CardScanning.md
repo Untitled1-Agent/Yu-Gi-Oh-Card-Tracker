@@ -4,14 +4,7 @@
 
 The OpenYuGi AI Scanner is a local-first computer vision system designed to identify Yu-Gi-Oh! cards via a webcam. Unlike cloud-based scanners, it runs entirely on your hardware, ensuring privacy and zero latency penalties from network uploads.
 
-It utilizes a multi-stage pipeline involving:
-1.  **Object Detection**: Finding the card in the video frame (Contour or YOLO).
-2.  **Optical Character Recognition (OCR)**: Reading text (Set Code, Name, Stats) using EasyOCR or DocTR.
-3.  **Visual Analysis**: Identifying Rarity (foil vs common) and 1st Edition status.
-4.  **Feature Matching**: Verifying artwork against a local database using YOLO classification or ORB features.
-5.  **Heuristic Matching**: A weighted scoring algorithm to determine the best match from the database.
-
----
+The scanner performs recognition locally. See the [pipeline](../src/services/scanner/pipeline.py) and [manager](../src/services/scanner/manager.py) for implementation details.
 
 ## 2. Hardware & Setup
 
@@ -81,24 +74,9 @@ Click **COMMIT** to move all cards from "Recent Scans" to your **Target Collecti
 
 ---
 
-## 4. Technical Deep Dive: The Matching Algorithm
+## 4. Matching and ambiguity
 
-The scanner uses a weighted scoring system to rank database candidates against the OCR results. A score > 30 is required for a match.
-
-| Factor | Points | Description |
-| :--- | :--- | :--- |
-| **Exact Set Code** | **+80** | OCR matches DB exactly (e.g., `MRD-EN001`). |
-| **Normalized Code** | **+75** | Region-agnostic match (e.g., OCR sees `MRD-DE001`, DB has `MRD-EN001`). |
-| **Name Match** | **+50** | Exact name match (normalized). |
-| **Partial Name** | **+25** | Partial string match on name. |
-| **Passcode** | **+45** | 8-digit code at bottom-left matches exactly. |
-| **Art Match** | **+40** | Artwork matches a specific variant image ID. |
-| **Card Type** | **+10** | "Spell"/"Trap" keyword matches card type. |
-| **Stats** | **+15** (x2) | ATK and/or DEF values match. |
-
-**Virtual Candidates**: If the scanner finds a "Normalized Match" (e.g., German card scanned, only English in DB), it injects a "Virtual Candidate" with the scanned Set Code (`MRD-DE...`) and gives it a score boost (+12) to ensure it appears as the top result, allowing you to add the localized variant to your DB automatically.
-
----
+The [scanner manager](../src/services/scanner/manager.py) owns matching weights and candidate selection. Use the ambiguity dialog to verify exact printings; do not treat a heuristic match as proof of rarity or artwork.
 
 ## 5. Advanced Configuration (Debug Lab)
 

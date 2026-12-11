@@ -243,27 +243,7 @@ Scanner accuracy depends more on your capture environment than on any single mod
 
 A light background can work well with the preprocessing mode optimized for light surfaces; a dark playmat can work better for light card borders. Use the Debug Lab to see which choice produces a clean contour on your hardware.
 
-### How it processes a card
-
-```text
-Browser capture
-    ↓
-Edge or YOLO card detection
-    ↓
-Perspective correction and region extraction
-    ↓
-EasyOCR / DocTR text recognition
-    ↓
-Edition, rarity, type, and art analysis
-    ↓
-Heuristic candidate scoring
-    ↓
-Automatic result or ambiguity dialog
-```
-
-Processing runs on a dedicated worker thread so the UI never blocks, and the **Debug Lab** lets you compare preprocessing modes, OCR engines, and matching thresholds while inspecting every intermediate image.
-
-📖 The full walkthrough — hardware tips, the weighted matching algorithm, Debug Lab controls, and scanner-specific troubleshooting — lives in the [Card Scanning guide](docs/CardScanning.md).
+📖 See the [Card Scanning guide](docs/CardScanning.md) for hardware setup, capture, Debug Lab controls, and troubleshooting.
 
 ## 💾 Local data, backups, and offline use
 
@@ -299,18 +279,7 @@ If space is limited, `data/images/` and `data/sets/` can usually be excluded bec
 
 ### The collection data model
 
-The collection hierarchy separates card identity, printing identity, and physical copies:
-
-```text
-Collection
-└── CollectionCard                 base card identity (`card_id`)
-    └── CollectionVariant          set + rarity + artwork (`variant_id`)
-        └── CollectionEntry        condition + language + edition + location
-```
-
-This structure is what lets OpenYuGi keep alternate artworks distinct for collectors while still resolving gameplay counts back to the base card. The complete model — field-by-field notes and an annotated collection JSON example — is documented in **[Architecture & Data Model](docs/Architecture.md#collection-data-model)**.
-
-> ⚠️ Do not edit a collection file while OpenYuGi is running; the next application save may overwrite the external change.
+See [the executable schema and compatibility boundaries](docs/Architecture.md#collection-data-model). Stop OpenYuGi before editing collection files.
 
 ## 🔒 Configuration and security
 
@@ -336,25 +305,7 @@ The local-first model keeps collection data on your machine, but some actions in
 
 ## 🏗️ Architecture
 
-OpenYuGi is a server-rendered Python application built with **NiceGUI**, **FastAPI**, **Pydantic**, and local filesystem persistence.
-
-| Directory | Responsibility |
-| --- | --- |
-| `src/core/` | Domain models, configuration, persistence, constants, and changelogs; no UI code |
-| `src/services/` | Collection mutation, APIs, authentication, pricing, images, imports, storage, and other integrations |
-| `src/services/scanner/` | Computer-vision models, pipeline, worker manager, and scan events |
-| `src/ui/` | NiceGUI pages, layout, theme, and page controllers |
-| `src/ui/components/` | Reusable card, filter, structure-deck, and ambiguity components |
-| `src/api/` | Authenticated FastAPI request models and `/api/v1` routes |
-| `tests/` | Automated test suite |
-| `docs/` | Feature guides and screenshots |
-| `data/` | Runtime user data and caches; ignored by Git |
-
-At a high level, every inventory change loads a `Collection` Pydantic model, goes through `CollectionEditor`, records a changelog operation, and is written back as a full replacement file before the UI refreshes. Background work — network calls, heavy computation, the scanner pipeline — is kept off the NiceGUI event loop.
-
-📐 The full technical deep dive — the six core implementation rules, the collection transaction flow, drag-and-drop internals, the authenticated `/api/v1` surface, the scanner threading model, and the complete on-disk data model — lives in **[Architecture & Data Model](docs/Architecture.md)**.
-
-> [`AGENTS.md`](AGENTS.md) is the authoritative architectural manual for contributors and coding assistants. Read it before changing implementation code.
+See [AGENTS.md](AGENTS.md) for implementation checks and [local file compatibility and deployment boundaries](docs/Architecture.md) for integration decisions.
 
 ## 🛠️ Development
 
@@ -391,12 +342,9 @@ Build output is written beneath `dist/OpenYuGi/`. Platform-specific binaries sho
 ### Contribution workflow
 
 1. Fork the repository and create a focused branch from `main`.
-2. Read [`AGENTS.md`](AGENTS.md) and the [`docs/`](docs/Home.md) guide for the subsystem you intend to change.
-3. Keep domain logic in `src/core/` or `src/services/`; keep presentation in `src/ui/`.
-4. Add or update isolated tests for behavioral changes.
-5. Run `python -m pytest tests/` from the repository root.
-6. Check `git diff` for generated images, logs, caches, local data, and credentials before committing.
-7. Open a pull request that explains the problem, solution, verification, and any new dependencies or migration concerns.
+2. Follow [`AGENTS.md`](AGENTS.md); run the policy check and isolated tests.
+3. Check `git diff` for generated images, logs, caches, local data, and credentials before committing.
+4. Open a pull request that explains the problem, solution, verification, and any new dependencies or migration concerns.
 
 ## 🩹 Troubleshooting
 
@@ -471,7 +419,7 @@ The README is the front door; these guides are the rooms. 🚪
 | Guide | Scope |
 | --- | --- |
 | [Documentation home](docs/Home.md) | Short index of feature documentation |
-| [Architecture & Data Model](docs/Architecture.md) | Stack, implementation rules, transaction flow, API, and the on-disk data model |
+| [Local file compatibility](docs/Architecture.md) | Schema, backup and deployment boundaries |
 | [Dashboard](docs/Dashboard.md) | Metrics, charts, collection selection, and navigation |
 | [Collection](docs/Collection.md) | Inventory views, filtering, values, and entry editing |
 | [Storage](docs/Storage.md) | Boxes, binders, location details, and card movement |
@@ -480,7 +428,7 @@ The README is the front door; these guides are the rooms. 🚪
 | [Bulk Add](docs/BulkAdd.md) | High-volume collection entry and batch editing |
 | [Import Tools](docs/ImportTools.md) | JSON, Cardmarket, and collection-merge imports |
 | [Database Editor](docs/DBEditor.md) | Local metadata and custom card/set maintenance |
-| [Card Scanning](docs/CardScanning.md) | Scanner workflow, Debug Lab, and pipeline details |
+| [Card Scanning](docs/CardScanning.md) | Scanner workflow, Debug Lab, and troubleshooting |
 | [Settings](docs/Settings.md) | Preferences and data downloads |
 | [FAQ and troubleshooting](docs/FAQ_Troubleshooting.md) | Additional operating and scanner help |
 | [Cross-platform beginner tutorial](docs/Cross%E2%80%91Platform%20Beginner%20Tutorial%20to%20Run%20Yu%E2%80%91Gi%E2%80%91Oh%E2%80%91Card%E2%80%91Tracker%20on%20Windows%2C%20macOS%2C%20and%20Ubuntu%20Using%20Conda.md) | Detailed Conda setup on Windows, macOS, and Ubuntu |
