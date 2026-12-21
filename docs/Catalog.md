@@ -130,6 +130,28 @@ identical, the one whose variant id your collections already use is kept.
 Prices (`set_price`, `card_prices`) and `cardmarket_url` values written by the price tools
 are not local edits; they come from their sources.
 
+## Base file and view
+
+`card_db*.json` is the **base**: what the sources say. The app shows the **view**: the base with the
+overlay on top. A local edit changes the overlay and the view, never the base, also when the whole
+database is saved (#643). So forgetting an edit shows the source's value at once, and an undo finds the
+original value.
+
+Versions before this wrote the view into the base. `GET /api/v1/db/overlay/baked` lists edits that are
+still in there. They are harmless while the overlay holds them, and the next refresh takes them out.
+
+Before a refresh or an automatic update is written, a guard compares the old and the new view. It refuses
+the whole update, and changes nothing, if a card or printing would disappear, a printing would get another
+set code, rarity or artwork, or a local edit would stop working.
+
+## Sets
+
+Every set has an id (`LOB~legend-of-blue-eyes-white-dragon`), because several sets can share a prefix.
+`data/db/set_catalog.json` holds all of them with the source's prefix; `sets.json` is the index by prefix,
+built from it, where the largest set answers for a shared prefix. Everything that takes a set code also
+takes a set id, for example `GET /api/v1/db/sets/{id}`. A prefix rename in the DB Editor also moves the
+set's entry and survives a refresh of the set list (#589).
+
 ## File format (`schema_version: 1`)
 
 ```json
@@ -167,7 +189,7 @@ are not local edits; they come from their sources.
   (`entity_type` `catalog_overlay`, plus the `card`/`catalog` entries of the database save).
 - **Backups (#572)** include `data/db/overlay.json` as is. `GET /api/v1/db/overlay` returns
   the document, `PUT /api/v1/db/overlay` (admin) validates and replaces it and applies it
-  to the loaded databases. Replacing the overlay does not undo edits already written into
+  to the loaded databases. Replacing the overlay does not undo edits that older versions wrote into
   `card_db.json`.
 
 ## Conflicts
@@ -210,7 +232,7 @@ kind. The DB Editor shows a notice with a **View report** button;
 `GET /api/v1/db/overlay/migration` the status (`pending`, `deferred`, `done`, `failed`, counts, and
 `needs_review` / `review`: what is still undecided, counted against the current overlay).
 To undo a kept text edit that was really an errata, use **Use upstream text** in the report
-or `DELETE /api/v1/db/cards/{id}/edits` (the next refresh restores the upstream text).
+or `DELETE /api/v1/db/cards/{id}/edits` (the source's text shows again).
 Add `variant_id=` to undo one variant's add, edit or deletion. Custom cards are refused
 (`400`): their record is the card itself, so edit or delete the card instead.
 

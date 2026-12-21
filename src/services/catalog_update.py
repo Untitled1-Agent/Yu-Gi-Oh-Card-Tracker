@@ -445,7 +445,7 @@ def prepare_cards(cards: List[Any]) -> List[Any]:
         for s in card.card_sets:
             if s.image_id is None:
                 s.image_id = default_image
-            s.variant_id = generate_variant_id(card.id, s.set_code, s.set_rarity, s.image_id)
+            s.variant_id = generate_variant_id(card.id, s.set_code, s.set_rarity, s.image_id, s.set_name)
         kept.append(card)
     return kept
 

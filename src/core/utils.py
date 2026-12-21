@@ -272,10 +272,12 @@ def get_legacy_code(prefix: str, number: str, language: str) -> Optional[str]:
         return f"{prefix}-{legacy_char}{number}"
     return None
 
-def generate_variant_id(card_id: int, set_code: str, rarity: str, image_id: Optional[int] = None) -> str:
+def generate_variant_id(card_id: int, set_code: str, rarity: str, image_id: Optional[int] = None,
+                        set_name: Optional[str] = None) -> str:
     """
     Generates a deterministic unique ID for a card variant using MD5.
     Useful for ensuring stable IDs across API fetches.
+    ``set_name`` only counts for a printing without a set code (#619), so ids of coded printings never change.
     """
     # Normalize inputs to ensure stability
     s_code = set_code.strip().upper()
@@ -283,4 +285,6 @@ def generate_variant_id(card_id: int, set_code: str, rarity: str, image_id: Opti
     s_img = str(image_id) if image_id is not None else ""
 
     raw_str = f"{card_id}|{s_code}|{s_rarity}|{s_img}"
+    if not s_code and (set_name or "").strip():
+        raw_str += f"|{' '.join(set_name.split()).casefold()}"
     return hashlib.md5(raw_str.encode('utf-8')).hexdigest()

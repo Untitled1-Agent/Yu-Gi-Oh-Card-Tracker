@@ -9,6 +9,7 @@ from src.ui.collection import build_collector_rows, CollectorRow, CardViewModel,
 from src.core.persistence import persistence
 from src.ui.save_conflict import save_collection_from_ui
 from src.core.utils import transform_set_code, normalize_set_code
+from src.services.catalog_sets import image_key, is_set_id, prefix_of
 import asyncio
 import logging
 from datetime import datetime
@@ -16,7 +17,8 @@ import re
 
 logger = logging.getLogger(__name__)
 
-def build_set_rows(api_cards, collection, target_set_code):
+def build_set_rows(api_cards, collection, target_set_code, set_id=None, matcher=None):
+    """Rows of one set. ``set_id`` with ``matcher`` leaves out other sets with the same prefix."""
     rows = []
     # Build ownership map
     owned_map = {} # card_id -> CollectionCard
@@ -32,7 +34,8 @@ def build_set_rows(api_cards, collection, target_set_code):
 
         # Filter sets for this specific target set
         # We match if the set code starts with the prefix (case insensitive)
-        matching_sets = [s for s in card.card_sets if s.set_code.split('-')[0].lower() == prefix]
+        matching_sets = [s for s in card.card_sets if s.set_code.split('-')[0].lower() == prefix
+                         and (matcher is None or matcher.set_id(s.set_code, s.set_name) == set_id)]
 
         for s in matching_sets:
             # Check ownership
@@ -311,7 +314,11 @@ class BrowseSetsPage:
         # Override with real counts from local DB
         try:
             real_counts = await ygo_service.get_real_set_counts()
+            by_id = await ygo_service.get_set_counts_by_id()
             for s in sets_info:
+                if s.get('id'):
+                    s['count'] = by_id.get(s['id'], s.get('count') or 0)
+                    continue
                 code = s.get('code')
                 if code:
                     prefix = code.split('-')[0].upper()
@@ -472,8 +479,11 @@ class BrowseSetsPage:
         cards = await ygo_service.get_set_cards(set_code)
         self.state['detail_cards'] = cards
 
-        # Build Rows
-        rows = await run.io_bound(build_set_rows, cards, self.state['current_collection'], set_code)
+        # Build Rows (a set id also tells sets with the same prefix apart)
+        info = self.state.get('selected_set_info') or {}
+        matcher = ygo_service.set_matcher() if is_set_id(set_code) else None
+        rows = await run.io_bound(build_set_rows, cards, self.state['current_collection'],
+                                  info.get('code') if matcher else set_code, set_code if matcher else None, matcher)
         self.state['detail_rows_collectors'] = rows
         self.state['detail_rows'] = rows # Keep legacy ref just in case
 
@@ -620,7 +630,7 @@ class BrowseSetsPage:
         elif key == 'Owned':
              res.sort(key=lambda x: get_qty(x), reverse=desc)
         elif key == 'Set Code':
-             current_set_prefix = self.state.get('selected_set', '').split('-')[0].lower() if is_cons else ""
+             current_set_prefix = prefix_of(self.state.get('selected_set', '')).lower() if is_cons else ""
              def get_set_code(x):
                  if is_cons:
                      # For consolidated, try to find the matching set code for current set
@@ -746,7 +756,7 @@ class BrowseSetsPage:
 
                         # Sort by rarity (rarest first)
                         def get_card_rarity_index(c):
-                             target_prefix = set_code.split('-')[0].lower()
+                             target_prefix = prefix_of(set_code).lower()
                              best_idx = 999
                              if c.card_sets:
                                  for s in c.card_sets:
@@ -853,7 +863,7 @@ class BrowseSetsPage:
     def render_set_card(self, set_info):
         async def on_click(e):
             logger.info(f"Click detected on set: {set_info['code']}")
-            await self.open_set_detail(set_info['code'])
+            await self.open_set_detail(set_info.get('id') or set_info['code'])
 
         # Use a plain div with q-card class
         with ui.element('div').classes('oy-accent-border-hover q-card w-full p-0 overflow-hidden cursor-pointer hover:-translate-y-0.5 transition-all relative') \
@@ -864,7 +874,7 @@ class BrowseSetsPage:
             with ui.element('div').classes('relative w-full h-[240px] sm:h-[320px] md:h-[420px] xl:h-[480px] 2xl:h-[600px] bg-black/40 overflow-hidden'):
                 # Content Container
                 content_container = ui.element('div').classes('w-full h-full')
-                self.render_set_visual(content_container, set_info['code'], set_info.get('image'))
+                self.render_set_visual(content_container, image_key(set_info), set_info.get('image'))
 
             # Text Area
             with ui.column().classes('px-4 py-3 w-full gap-0'):
@@ -1189,7 +1199,7 @@ class BrowseSetsPage:
             # Image
             with ui.element('div').classes('w-32 h-64 relative bg-black/40 rounded-xl border border-white/10 shadow-lg overflow-hidden flex-none'):
                  container = ui.element('div').classes('w-full h-full')
-                 self.render_set_visual(container, info['code'], info.get('image'))
+                 self.render_set_visual(container, image_key(info), info.get('image'))
 
             # Info
             with ui.column().classes('gap-2 flex-grow min-w-0'):
