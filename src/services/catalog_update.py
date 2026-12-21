@@ -26,6 +26,7 @@ Field rules (conservative, see ``docs/Catalog.md``):
 from __future__ import annotations
 
 import html
+import functools
 import json
 import logging
 import os
@@ -231,6 +232,7 @@ NAMES_PER_QUERY = 10
 EXTRA_RARITIES = ("Pharaoh's Rare", "Grand Master Rare")
 
 
+@functools.lru_cache(maxsize=1)
 def known_rarities() -> Dict[str, str]:
     """lower-case name -> canonical name of every rarity the app knows."""
     from src.core.constants import RARITY_ABBREVIATIONS, RARITY_RANKING
