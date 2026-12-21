@@ -172,6 +172,8 @@ if __name__ == "__main__":
         favicon='🃏',
         reload=False,
         storage_secret=get_storage_secret(),
+        # Open event streams (/api/v1/openings/events) never end by themselves; don't wait for them.
+        timeout_graceful_shutdown=3,
         session_middleware_kwargs={
             'same_site': 'lax',
             'https_only': os.environ.get('OPENYUGI_SECURE_COOKIES', '').lower() in {'1', 'true', 'yes'},
