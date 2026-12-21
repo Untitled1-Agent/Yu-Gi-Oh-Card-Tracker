@@ -71,6 +71,7 @@ KONAMI_CARD_URL = "https://www.db.yugioh-card.com/yugiohdb/card_search.action?op
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 SMALL_WIDTH = 168  # YGOPRODeck's cards_small width; used when scaling a Yugipedia original
 MAX_LIST = 500  # entries per list in a report
+NO_KONAMI_ROWS = "no stored Konami print rows (the app does not read Konami's card pages)"
 NO_IMAGE_ID = "no image id in the catalog"
 
 ATTRIBUTION = {
@@ -787,12 +788,12 @@ class ImageSync:
                 self.index.save()
                 saved_at = self.art.lookups
             konami_id = (self.index.data["konami_ids"].get(str(card_id)) or {}).get("konami_id")
-            rows = await self.art.konami_prints(konami_id, self.max_lookups) if konami_id else None
+            rows = await self.art.konami_prints(konami_id) if konami_id else None
             if rows is None:
                 check["pending"] += 1
                 why = ("no Konami id for this card" if not konami_id and str(card_id) in self.index.data["konami_ids"]
-                       else self.art.konami_blocked or "Konami page not fetched yet (lookup budget)")
-                status = "unverified" if not konami_id and str(card_id) in self.index.data["konami_ids"] else "pending"
+                       else NO_KONAMI_ROWS if konami_id else "Konami id not looked up yet (lookup budget)")
+                status = "unverified" if konami_id or str(card_id) in self.index.data["konami_ids"] else "pending"
                 for position in positions:
                     result[position] = {"status": status, "detail": {"reason": why}}
                 continue
@@ -850,12 +851,9 @@ class ImageSync:
             if not konami_id:
                 notes.append("no Konami id for this passcode" if known else "Konami id not looked up yet")
         if konami_id:
-            rows = await self.art.konami_prints(konami_id, self.max_lookups)
+            rows = await self.art.konami_prints(konami_id)
             if rows is None:
-                if self.art.konami_blocked:
-                    notes.append(self.art.konami_blocked)
-                else:
-                    return {"status": "pending", "reason": "lookup budget of this run used up; run again to continue"}
+                notes.append(NO_KONAMI_ROWS)
             else:
                 override = self.index.data["art_overrides"].get(str(target.image_id))
                 arts: Dict[int, List[Printing]] = {}
@@ -1206,8 +1204,6 @@ class ImageSync:
         groups = [PoliteFetcher.group(u) for u in self.fetcher.requests]
         report["requests"] = {"total": len(groups), "lookups": self.art.lookups,
                               **{g: groups.count(g) for g in ("ygoprodeck", "konami", "ygoresources", "yugipedia")}}
-        if self.art.konami_blocked:
-            report["konami_blocked"] = self.art.konami_blocked
         report["seconds"] = round(time.monotonic() - started, 1)
         report["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         report["cancelled"] = self.cancelled

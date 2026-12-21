@@ -745,7 +745,7 @@ def build_server(api: OpenYuGiApi, *, output_dir: Optional[str] = None) -> MCPSe
         if not report:
             return None
         keys = ("dry_run", "high_res", "catalog", "images", "printings", "download", "requests", "seconds",
-                "konami_blocked", "art_check", "attribution", "notes")
+                "art_check", "attribution", "notes")
         out = {k: report[k] for k in keys if k in report}
         for key in ("missing", "ambiguous", "pending", "local_only", "failed", "printings_missing",
                     "printings_art_mismatch", "printings_ambiguous", "printings_unmatched", "would_replace", "replaced"):
