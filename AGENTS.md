@@ -75,6 +75,12 @@ The Transaction Manager.
 *   *Pitfall*: `run.io_bound` drops context variables. Use `src.services.async_utils.io_bound` when a blocking call writes audited data for a request.
 *   Undo never deletes history: `ChangelogManager.undo_last_change` appends an `undo` marker plus an audit `undo` entry.
 
+### 4.1.2. Ledger, Sealed Products, Openings (`src/services/ledger/`, `src/services/sealed/`)
+*   Append-only journal `data/ledger/journal.jsonl`; state, lots, costs and pack counts are always derived from it. See `docs/Ledger.md`.
+*   Write only through `LedgerService.run` (or the services on top of it): it validates the whole book, journals, audits and notifies. Never store a derived number.
+*   Money is integer cents; divide only with `money.split` / `money.portion`. `None` means unknown, never zero.
+*   `src/services/ledger/` holds no game rules; Yu-Gi-Oh! specifics live in `src/services/sealed/yugioh.py`.
+
 ### 4.2. Scanner Architecture (`src/services/scanner/`)
 An Event-Driven State Machine.
 *   **`ScannerManager` (Daemon)**:

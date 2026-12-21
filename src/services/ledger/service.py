@@ -1,0 +1,481 @@
+"""Ledger service: record, correct and undo transactions; read lots and balances.
+
+Every write goes through :meth:`LedgerService.run`: take the file lock, build the new
+state, derive the whole book from it, refuse it if anything does not add up, append one
+journal line, record the audit entry. A ``request_id`` makes a call repeatable: the same
+request again returns the first result and changes nothing.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Type, TypeVar, Union
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.core.actor_context import get_current_actor
+from src.core.audit import audit
+from src.services.ledger.book import Book, LedgerError, Lot, build_book
+from src.services.ledger.journal import Journal, Key, Operation
+from src.services.ledger.model import ADJUST_OUT, Extra, ItemRef, Line, Pull, Source, Transaction
+from src.services.ledger.money import BASE_CURRENCY, MoneyError, parse_amount, parse_rate
+
+logger = logging.getLogger(__name__)
+
+LEDGER_PATH = os.path.join("data", "ledger", "journal.jsonl")
+MAX_INLINE_CHANGES = 20
+Amount = Union[str, int, float]
+Raw = Dict[str, Any]
+M = TypeVar("M", bound=BaseModel)
+
+
+class NotFoundError(KeyError):
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else "not found"
+
+
+class ConflictError(ValueError):
+    """The request clashes with something already recorded; ``existing_id`` names it if known."""
+
+    def __init__(self, message: str, existing_id: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.existing_id = existing_id
+
+
+class _Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class LineInput(_Input):
+    id: Optional[str] = Field(None, description="On an update: the existing line this replaces")
+    item: Optional[ItemRef] = None
+    quantity: int = Field(1, ge=0, le=1_000_000)
+    amount: Optional[Amount] = Field(None, description="Money for the whole line; leave out if unknown")
+    unit_amount: Optional[Amount] = Field(None, description="Money per copy, instead of amount")
+    sources: Optional[List[Source]] = Field(None, description="Lots the copies come from; default: oldest first")
+    unknown_quantity: Optional[int] = Field(None, ge=0, description="Sold copies without a purchase record")
+    reason: Optional[str] = None
+    label: str = ""
+    link: Dict[str, str] = Field(default_factory=dict)
+
+
+class ExtraInput(_Input):
+    kind: Literal["shipping", "fee", "discount", "other"]
+    amount: Amount = Field(description="Positive: it cost you money. Negative: a discount, or shipping the buyer paid")
+    note: str = ""
+
+
+class TransactionInput(_Input):
+    type: Literal["buy", "sell", "expense", "adjust"]
+    date: str = Field(description="YYYY-MM-DD")
+    currency: str = Field("EUR", pattern=r"^[A-Z]{3}$")
+    fx_rate: Optional[Amount] = Field(None, description="EUR for one unit of the currency on that day")
+    lines: List[LineInput] = Field(min_length=1, max_length=5000)
+    extras: List[ExtraInput] = Field(default_factory=list, max_length=50)
+    platform: str = Field("", max_length=60)
+    reference: Optional[str] = Field(None, max_length=120, description="Order number; recorded once per platform")
+    counterparty: str = Field("", max_length=200)
+    note: str = Field("", max_length=5000)
+
+
+@dataclass
+class Outcome:
+    result: Dict[str, Any]
+    operation_id: Optional[str]
+    replayed: bool = False
+
+    @property
+    def warnings(self) -> List[str]:
+        return list(self.result.get("warnings") or [])
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}{uuid.uuid4().hex[:12]}"
+
+
+def fingerprint(payload: Any) -> str:
+    def plain(value: Any) -> Any:
+        return value.model_dump(mode="json") if isinstance(value, BaseModel) else str(value)
+
+    raw = json.dumps(payload, sort_keys=True, default=plain, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+class Draft:
+    """The state a write is preparing: the saved records plus this operation's changes."""
+
+    def __init__(self, service: "LedgerService") -> None:
+        self._service = service
+        self.changes: Dict[Key, Union[BaseModel, Raw, None]] = {}
+        self.warnings: List[str] = []
+        self.undoes: Optional[str] = None
+        self.seq = service.journal.next_seq
+        self.now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    def all(self, kind: str, model: Type[M]) -> Dict[str, M]:
+        """Every record of a kind, this draft included. Read only: use :meth:`get` to change one."""
+        out = dict(self._service._parsed(kind, model))
+        for (changed_kind, record_id), value in self.changes.items():
+            if changed_kind == kind:
+                if value is None:
+                    out.pop(record_id, None)
+                else:
+                    out[record_id] = model(**value) if isinstance(value, dict) else value  # type: ignore[assignment]
+        return out
+
+    def get(self, kind: str, record_id: str, model: Type[M]) -> M:
+        """A copy of one record, to be changed and :meth:`put` back."""
+        value = self.all(kind, model).get(record_id)
+        if value is None:
+            raise NotFoundError(f"{kind} {record_id} not found")
+        return value.model_copy(deep=True)
+
+    def put(self, kind: str, record_id: str, value: Union[BaseModel, Raw]) -> None:
+        self.changes[(kind, record_id)] = value
+
+    def remove(self, kind: str, record_id: str) -> None:
+        self.changes[(kind, record_id)] = None
+
+    def put_transaction(self, tx: Transaction) -> Transaction:
+        """Store a new or changed transaction with its bookkeeping fields."""
+        if not tx.seq:
+            tx.seq, tx.created_at = self.seq, self.now
+        elif ("tx", tx.id) not in self.changes:
+            tx.revision += 1
+        tx.updated_at = self.now
+        self.put("tx", tx.id, tx)
+        return tx
+
+    def transactions(self) -> Dict[str, Transaction]:
+        return self.all("tx", Transaction)
+
+    def pulls(self) -> Dict[str, Pull]:
+        return self.all("pull", Pull)
+
+    def book(self) -> Book:
+        """The book with this draft's changes (computed anew, so ask once per write)."""
+        return build_book(self.transactions(), self.pulls()) if self.changes else self._service.book()
+
+
+class LedgerService:
+    def __init__(self, path: str = LEDGER_PATH) -> None:
+        self.journal = Journal(path)
+        self._listeners: List[Callable[[Operation], None]] = []
+        self._guards: List[Callable[[Draft], None]] = []
+        self._clear_cache()
+
+    def _clear_cache(self) -> None:
+        self._models: Dict[Key, Tuple[Raw, BaseModel]] = {}
+        self._kinds: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+        self._book: Optional[Tuple[int, Book]] = None
+
+    # ------------------------------------------------------------------ state
+    @property
+    def path(self) -> str:
+        return self.journal.path
+
+    def add_listener(self, callback: Callable[[Operation], None]) -> None:
+        """Call ``callback(operation)`` after each saved operation, in the writing thread."""
+        self._listeners.append(callback)
+
+    def remove_listener(self, callback: Callable[[Operation], None]) -> None:
+        if callback in self._listeners:
+            self._listeners.remove(callback)
+
+    def add_guard(self, guard: Callable[[Draft], None]) -> None:
+        """Let ``guard(draft)`` refuse a write (undo included) by raising."""
+        self._guards.append(guard)
+
+    def _refresh(self) -> None:
+        if self.journal.refresh():
+            self._clear_cache()
+
+    def _parsed(self, kind: str, model: Type[M]) -> Dict[str, M]:
+        version = len(self.journal.operations)
+        cached = self._kinds.get(kind)
+        if cached is not None and cached[0] == version:
+            return cached[1]
+        out: Dict[str, M] = {}
+        for key, raw in self.journal.records.items():
+            if key[0] == kind:
+                known = self._models.get(key)
+                if known is None or known[0] is not raw:
+                    known = self._models[key] = (raw, model(**raw))
+                out[key[1]] = known[1]  # type: ignore[assignment]
+        self._kinds[kind] = (version, out)
+        return out
+
+    def records(self, kind: str, model: Type[M]) -> Dict[str, M]:
+        """Every saved record of a kind. The models are shared: do not change them."""
+        with self.journal.lock:
+            self._refresh()
+            return dict(self._parsed(kind, model))
+
+    def book(self) -> Book:
+        with self.journal.lock:
+            self._refresh()
+            version = len(self.journal.operations)
+            if self._book is None or self._book[0] != version:
+                self._book = (version, build_book(self._parsed("tx", Transaction), self._parsed("pull", Pull)))
+            return self._book[1]
+
+    # ------------------------------------------------------------------ writing
+    def run(self, name: str, change: Callable[[Draft], Dict[str, Any]], *,
+            summary: Union[str, Callable[[Dict[str, Any]], str]] = "", request_id: Optional[str] = None,
+            payload: Any = None, entity: str = "ledger", action: str = "update") -> Outcome:
+        """Apply one operation completely or not at all."""
+        with self.journal.lock:
+            self._refresh()
+            mark = fingerprint([name, payload]) if request_id else None
+            earlier = self.journal.by_request.get(request_id) if request_id else None
+            if earlier is not None and earlier.id not in self.journal.undone:
+                if earlier.fingerprint != mark:
+                    raise ConflictError(f"request id {request_id!r} was already used for something else", earlier.id)
+                return Outcome(dict(earlier.result), earlier.id, replayed=True)
+            draft = Draft(self)
+            result = change(draft)
+            if draft.warnings:
+                result["warnings"] = list(draft.warnings)
+            changes: Dict[Key, Optional[Raw]] = {}
+            for key, value in draft.changes.items():
+                raw = value.model_dump(mode="json") if isinstance(value, BaseModel) else value
+                if raw != self.journal.records.get(key):
+                    changes[key] = raw
+            if not changes:
+                return Outcome(result, None)
+            for guard in self._guards:
+                guard(draft)
+            money = any(kind in ("tx", "pull") for kind, _ in changes)
+            book = build_book(draft.transactions(), draft.pulls()) if money else self.book()
+            op = Operation(
+                id=new_id("op-"), seq=draft.seq, at=draft.now, name=name,
+                summary=summary(result) if callable(summary) else summary, changes=changes, result=result,
+                request_id=request_id, fingerprint=mark, undoes=draft.undoes, actor=get_current_actor().name)
+            self.journal.append(op)
+            self._book = (len(self.journal.operations), book)
+            self._audit(op, entity, action)
+            for listener in list(self._listeners):
+                try:
+                    listener(op)
+                except Exception:  # a listener must not fail a saved change
+                    logger.exception("Ledger listener failed")
+            return Outcome(result, op.id)
+
+    @staticmethod
+    def _audit(op: Operation, entity: str, action: str) -> None:
+        before = {f"{k}/{i}": op.before[(k, i)] for k, i in op.changes if op.before[(k, i)] is not None}
+        after = {f"{k}/{i}": v for (k, i), v in op.changes.items() if v is not None}
+        full = None
+        if len(op.changes) > MAX_INLINE_CHANGES:
+            full = {"before": before, "after": after}
+            before = dict(list(before.items())[:MAX_INLINE_CHANGES])
+            after = dict(list(after.items())[:MAX_INLINE_CHANGES])
+        audit.record(entity, op.result.get("id") or op.id, action, before=before or None, after=after or None,
+                     summary=op.summary or op.name, full_diff=full,
+                     metadata={"operation_id": op.id, "records_changed": len(op.changes),
+                               **({"undoes": op.undoes} if op.undoes else {})})
+
+    def undo(self, operation_id: Optional[str] = None, *, request_id: Optional[str] = None) -> Outcome:
+        """Take back one operation (default: the latest). Refused if later changes build on it."""
+        def change(draft: Draft) -> Dict[str, Any]:
+            journal = self.journal
+            if operation_id is None:
+                op = next((o for o in reversed(journal.operations)
+                           if o.id not in journal.undone and not o.undoes), None)
+                if op is None:
+                    raise NotFoundError("there is nothing to undo")
+            else:
+                op = journal.by_id.get(operation_id)
+                if op is None:
+                    raise NotFoundError(f"operation {operation_id} not found")
+                if op.id in journal.undone:
+                    raise ConflictError("this operation was already undone", op.id)
+            for key, value in op.changes.items():
+                if journal.records.get(key) != value:
+                    later = next(o for o in reversed(journal.operations) if key in o.changes)
+                    raise ConflictError(f"{key[0]} {key[1]} was changed again later "
+                                        f"({later.summary or later.name}); undo that first", later.id)
+            draft.undoes = op.id
+            draft.changes.update(op.before)
+            return {"id": op.id, "undone": op.summary or op.name}
+
+        return self.run("undo", change, summary=lambda r: f"Undo: {r['undone']}", request_id=request_id,
+                        payload=operation_id, action="undo")
+
+    def operations(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self.journal.lock:
+            self._refresh()
+            return [{"id": o.id, "at": o.at, "name": o.name, "summary": o.summary, "actor": o.actor,
+                     "undone": o.id in self.journal.undone, "undoes": o.undoes, "records_changed": len(o.changes)}
+                    for o in reversed(self.journal.operations[-limit:])]
+
+    # ------------------------------------------------------------------ transactions
+    def record(self, data: TransactionInput, *, request_id: Optional[str] = None,
+               allow_duplicate: bool = False) -> Outcome:
+        def change(draft: Draft) -> Dict[str, Any]:
+            tx = draft.put_transaction(self.prepare(draft, data, allow_duplicate=allow_duplicate))
+            return {"id": tx.id}
+
+        return self.run(f"record {data.type}", change, summary=_describe(data), request_id=request_id,
+                        payload=[data, allow_duplicate], action="create")
+
+    def update(self, transaction_id: str, data: TransactionInput, *, revision: Optional[int] = None,
+               request_id: Optional[str] = None, allow_duplicate: bool = False) -> Outcome:
+        """Replace a transaction. Lines sent with their ``id`` keep their lot and its history."""
+        def change(draft: Draft) -> Dict[str, Any]:
+            old = draft.get("tx", transaction_id, Transaction)
+            if old.type != data.type:
+                raise ConflictError(f"this is a {old.type!r} transaction; remove it and record a {data.type!r} instead")
+            if revision is not None and revision != old.revision:
+                raise ConflictError(f"changed meanwhile (now revision {old.revision}); load it again", old.id)
+            draft.put_transaction(self.prepare(draft, data, old=old, allow_duplicate=allow_duplicate))
+            return {"id": transaction_id}
+
+        return self.run(f"correct {data.type}", change, summary=f"Corrected: {_describe(data)}",
+                        request_id=request_id, payload=[transaction_id, data, revision, allow_duplicate])
+
+    def void(self, transaction_id: str, *, request_id: Optional[str] = None) -> Outcome:
+        """Remove a transaction. Refused while sales or openings use its copies."""
+        def change(draft: Draft) -> Dict[str, Any]:
+            if draft.get("tx", transaction_id, Transaction).type == "open":
+                raise ConflictError("cancel the opening instead, so that its cards are released")
+            draft.remove("tx", transaction_id)
+            return {"id": transaction_id}
+
+        return self.run("void", change, summary=f"Removed transaction {transaction_id}", request_id=request_id,
+                        payload=transaction_id, action="delete")
+
+    def prepare(self, draft: Draft, data: TransactionInput, *, old: Optional[Transaction] = None,
+                allow_duplicate: bool = False) -> Transaction:
+        """Turn an input into a transaction: exact amounts, line ids, lots oldest first."""
+        reference = (data.reference or "").strip() or None
+        platform = data.platform.strip().lower()
+        if reference and not allow_duplicate:
+            for other in draft.transactions().values():
+                if (other.type, other.platform, other.reference) == (data.type, platform, reference) \
+                        and (old is None or other.id != old.id):
+                    raise ConflictError(f"{data.type} {reference} is already recorded", other.id)
+        previous = {line.id: line for line in old.lines} if old else {}
+        next_line = old.next_line if old else 1
+        lines = []
+        for given in data.lines:
+            if given.id is not None and given.id not in previous:
+                raise NotFoundError(f"line {given.id} not found")
+            line_id = given.id
+            if line_id is None:
+                line_id, next_line = str(next_line), next_line + 1
+            lines.append(Line(id=line_id, item=given.item, quantity=given.quantity,
+                              amount=self._line_amount(given, data.currency), sources=given.sources or [],
+                              unknown_quantity=given.unknown_quantity or 0, reason=given.reason, label=given.label,
+                              link=given.link))
+        tx = Transaction(
+            id=old.id if old else new_id("tx-"), seq=old.seq if old else 0, revision=old.revision if old else 1,
+            type=data.type, date=data.date, currency=data.currency,
+            fx_rate=None if data.fx_rate is None or data.currency == BASE_CURRENCY else parse_rate(data.fx_rate),
+            lines=lines, platform=platform, reference=reference, counterparty=data.counterparty.strip(),
+            note=data.note, next_line=next_line, created_at=old.created_at if old else "",
+            extras=[Extra(kind=e.kind, note=e.note, amount=parse_amount(e.amount, data.currency, allow_negative=True))
+                    for e in data.extras])
+        self._allocate(draft, tx, data.lines, previous)
+        return tx
+
+    @staticmethod
+    def _line_amount(line: LineInput, currency: str) -> Optional[int]:
+        if line.amount is not None and line.unit_amount is not None:
+            raise MoneyError("give either the line amount or the amount per copy, not both")
+        if line.unit_amount is not None:
+            return parse_amount(line.unit_amount, currency) * line.quantity
+        return None if line.amount is None else parse_amount(line.amount, currency)
+
+    @staticmethod
+    def _allocate(draft: Draft, tx: Transaction, inputs: List[LineInput], previous: Dict[str, Line]) -> None:
+        """Pick lots for lines that did not name any: oldest first, the rest "unknown cost" (sales only)."""
+        open_lines: List[Tuple[Line, LineInput]] = []
+        for line, given in zip(tx.lines, inputs):
+            sells = tx.type == "sell"
+            if line.item is None or not (sells or (tx.type == "adjust" and line.reason in ADJUST_OUT)):
+                continue
+            before = previous.get(line.id)
+            if given.sources is not None:
+                if sells and given.unknown_quantity is None:
+                    line.unknown_quantity = max(0, line.quantity - sum(s.quantity for s in line.sources))
+            elif before and before.item and given.unknown_quantity is None and before.quantity == line.quantity \
+                    and before.item.same_item(line.item) and before.item.facets == line.item.facets:
+                line.sources, line.unknown_quantity = before.sources, before.unknown_quantity
+            else:
+                open_lines.append((line, given))
+        if not open_lines:
+            return
+        lots = draft.book().lots
+        free = {lot.id: lot.remaining for lot in lots.values()}
+        for sign, group in ((1, previous.values()), (-1, tx.lines)):  # an edited sale gives its copies back first
+            for line in group:
+                for source in line.sources:
+                    if source.lot in free:
+                        free[source.lot] += sign * source.quantity
+        oldest_first = sorted(lots.values(), key=lambda l: (l.date, l.seq, l.order))
+        for line, given in open_lines:
+            wanted = line.quantity - (given.unknown_quantity or 0)
+            for lot in oldest_first:
+                take = min(wanted, free[lot.id])
+                if take > 0 and lot.date <= tx.date and line.item.accepts(lot.item):
+                    line.sources.append(Source(lot=lot.id, quantity=take))
+                    free[lot.id] -= take
+                    wanted -= take
+            if wanted <= 0:
+                continue
+            name = line.item.label or line.item.key
+            if tx.type != "sell":
+                raise LedgerError([f"{name}: only {line.quantity - wanted} of {line.quantity} copies have a purchase "
+                                   "record on that date"])
+            if given.unknown_quantity is not None:
+                raise LedgerError([f"{name}: {wanted} more of the sold copies have no purchase record on that date"])
+            line.unknown_quantity = wanted
+            draft.warnings.append(f"{name}: {wanted} of {line.quantity} sold copies have no matching purchase record; "
+                                  "their cost is unknown and they stay out of profit")
+
+    # ------------------------------------------------------------------ reading
+    def get(self, transaction_id: str) -> Transaction:
+        tx = self.records("tx", Transaction).get(transaction_id)
+        if tx is None:
+            raise NotFoundError(f"transaction {transaction_id} not found")
+        return tx
+
+    def list(self, *, type: Optional[str] = None, since: Optional[str] = None, until: Optional[str] = None,
+             query: Optional[str] = None) -> List[Transaction]:
+        needle = (query or "").strip().lower()
+        out = []
+        for tx in self.records("tx", Transaction).values():
+            if (type and tx.type != type) or (since and tx.date < since) or (until and tx.date > until):
+                continue
+            if needle:
+                text = [tx.counterparty, tx.reference or "", tx.note, tx.platform]
+                text += [part for line in tx.lines for part in (line.label, line.item.label if line.item else "")]
+                if not any(needle in part.lower() for part in text):
+                    continue
+            out.append(tx)
+        return sorted(out, key=lambda t: (t.date, t.seq), reverse=True)
+
+    def lots(self, *, kind: Optional[str] = None, key: Optional[str] = None, only_open: bool = False) -> List[Lot]:
+        """Lots, oldest first."""
+        return sorted((lot for lot in self.book().lots.values()
+                       if (kind is None or lot.item.kind == kind) and (key is None or lot.item.key == key)
+                       and (not only_open or lot.remaining > 0)), key=lambda l: (l.date, l.seq, l.order))
+
+
+def _describe(data: TransactionInput) -> str:
+    first = data.lines[0]
+    name = (first.item.label or first.item.key) if first.item else first.label or "costs"
+    more = f" and {len(data.lines) - 1} more" if len(data.lines) > 1 else ""
+    verb = {"buy": "Bought", "sell": "Sold", "expense": "Expense"}.get(data.type) \
+        or (first.reason or "adjusted").replace("_", " ").capitalize()
+    return f"{verb} {f'{first.quantity}x ' if first.item and first.quantity else ''}{name}{more}"
+
+
+ledger_service = LedgerService()
