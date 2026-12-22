@@ -27,11 +27,11 @@ from src.services.ledger.service import (
 )
 from src.services.sealed import prices
 from src.services.sealed.matching import (
-    ClosedProduct, OpeningState, OrderedCopy, Suggestion, card_language, ordered_copies, place, suggest,
+    ClosedProduct, OpeningState, OrderedCopy, Suggestion, card_language, ordered_copies, place, suggest, twin,
 )
 from src.services.sealed.scan_target import ScanTarget
 from src.services.sealed.products import SealedProduct
-from src.services.sealed.yugioh import CardInput, check_language, same_printing, set_prefix
+from src.services.sealed.yugioh import CardInput, check_language, same_language, same_printing, set_prefix
 
 
 class MissingValues(ValueError):
@@ -108,6 +108,7 @@ class OpeningChange(_Input):
     method: Optional[Literal["value", "equal"]] = None
     unrecorded_cards: Optional[int] = Field(None, ge=0, le=100000)
     unrecorded_value: Optional[Amount] = Field(None, description="Value of one card that was not recorded, in EUR")
+    contents_from_product: bool = Field(False, description="Use the list of fixed contents the product has now")
     pack_value: Optional[Amount] = Field(None, description="What one loose pack was worth on opening day, in EUR")
     name: Optional[str] = Field(None, min_length=1, max_length=200, description="To tell two boxes of one product apart")
 
@@ -147,6 +148,7 @@ class AssignResult:
     pack: Optional[int] = None
     suggestion: Optional[Suggestion] = None
     warnings: List[str] = field(default_factory=list)
+    twin_id: Optional[str] = None  # the same printing was already in this pack: the other card
 
 
 @dataclass
@@ -163,6 +165,8 @@ class OpeningService:
     def __init__(self, ledger: LedgerService) -> None:
         self.ledger = ledger
         self.target = ScanTarget(ledger.path)
+        self._refs: Set[str] = set()  # every scan that was ever assigned, read from the journal up to _refs_op
+        self._refs_op: Tuple[int, str] = (0, "")
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
@@ -170,7 +174,21 @@ class OpeningService:
         tx = draft.transactions().get(opening_id)
         if tx is None or tx.type != "open":
             raise NotFoundError(f"opening {opening_id} not found")
+        if tx.open.plan.get("product_type") == "case":
+            raise ConflictError("a case is unpacked in one step and holds no cards; it can only be cancelled as a whole")
         return tx.model_copy(deep=True)
+
+    def _released(self, pulls: Dict[str, Pull]) -> Set[str]:
+        """Scans that were assigned once and are not now: released, or their assignment undone."""
+        operations = self.ledger.journal.operations
+        count, last = self._refs_op
+        if count > len(operations) or (count and operations[count - 1].id != last):
+            count, self._refs = 0, set()  # another journal
+        for op in operations[count:]:
+            self._refs.update(value["source_ref"] for (kind, _), value in op.changes.items()
+                              if kind == "pull" and value and value.get("source_ref"))
+        self._refs_op = (len(operations), operations[-1].id if operations else "")
+        return self._refs - {p.source_ref for p in pulls.values()}
 
     @staticmethod
     def _states(transactions: Dict[str, Transaction], pulls: Dict[str, Pull]) -> Dict[str, OpeningState]:
@@ -187,7 +205,7 @@ class OpeningService:
         prefix, language, found = set_prefix(card.set_code), card_language(card), {}
         for lot in lots:
             product = products.get(lot.item.key)
-            speaks = lot.item.facets.get("language")
+            speaks = same_language(lot.item.facets.get("language"))
             if product is None or product.type == "case" or (speaks and language and speaks != language):
                 continue
             if prefix in product.set_codes or any(c.item.key == card.item().key for c in product.fixed_cards):
@@ -250,8 +268,7 @@ class OpeningService:
             language = lot.item.facets.get("language") or data.language
             plan = {"product_id": product.id, "product_name": product.name, "product_type": product.type,
                     "set_codes": product.set_codes, "language": language,
-                    "fixed_cards": [{"slot": str(i), "item": c.item.model_dump(mode="json"), "quantity": c.quantity}
-                                    for i, c in enumerate(product.fixed_cards)]}
+                    "fixed_cards": _contents(product)}
             tx = Transaction(
                 id=new_id("open-"), type="open", date=day,
                 lines=[Line(id="1", item=product.item(language), quantity=1, sources=[Source(lot=lot.id, quantity=1)])],
@@ -273,7 +290,7 @@ class OpeningService:
         if lot_id is not None:
             lots = [lot for lot in lots if lot.id == lot_id]
         if language is not None:
-            lots = [lot for lot in lots if lot.item.facets.get("language", language) == language]
+            lots = [lot for lot in lots if same_language(lot.item.facets.get("language")) in (None, language)]
         if not lots:
             raise ConflictError(f"no sealed copy of {product.name} is in stock"
                                 + (f" in {language}" if language else "") + "; add it first")
@@ -325,6 +342,7 @@ class OpeningService:
             pulls = self.ledger.records("pull", Pull)
             products = self.ledger.records("product", SealedProduct)
             lots = list(self.ledger.book().lots.values())
+            released = self._released(pulls)
         states = self._states(transactions, pulls)
         preferred_id = preferred_id or self.scanning_into()
         known = {p.source_ref: p for p in pulls.values() if p.source_ref}
@@ -344,7 +362,8 @@ class OpeningService:
                 out.append(Suggestion("from_order", reasons=["Counted as the copy you ordered."]))
                 continue
             orders = _left(ordered_copies(card, waiting, names), placed)
-            found = suggest(card, states.values(), orders, preferred_id, self._closed_products(products, sealed, card))
+            found = suggest(card, states.values(), orders, preferred_id, self._closed_products(products, sealed, card),
+                            ref in released)
             if found.preselected == "order":
                 placed[found.orders[0].lot_id] += 1
             elif found.opening_id is not None:
@@ -364,6 +383,7 @@ class OpeningService:
             placed: Dict[str, int] = defaultdict(int)
             into = preferred_id or self.scanning_into()
             known = {p.source_ref: p for p in pulls.values() if p.source_ref}
+            released = self._released(pulls)
             rows: List[Dict[str, Any]] = []
             for given in assignments:
                 row: Dict[str, Any] = {"source_ref": given.source_ref, "warnings": []}
@@ -393,7 +413,7 @@ class OpeningService:
                     if given.source_ref is None:
                         raise ValueError("automatic assignment needs source_ref, so that no scan is counted twice")
                     found = suggest(given.card, states.values(), _left(ordered_copies(given.card, waiting, names), placed),
-                                    into)
+                                    into, released=given.source_ref in released)
                     if found.decision != "auto":
                         row.update(status="needs_choice" if found.decision == "choose" else "ordinary",
                                    opening_id=found.opening_id)
@@ -407,6 +427,10 @@ class OpeningService:
                     unit, slot, reason = self._place_by_owner(state, given.card, given.pack, row["warnings"])
                     assigned_by, reasons = by, ["Chosen by you." if by == "owner" else "Chosen by an assistant.", reason]
                 item = given.card.item()
+                double = twin(state, given.card, unit)
+                if double is not None:
+                    row["twin_id"] = double.id
+                    row["warnings"].append(f"{item.label} is already in pack {unit}. If the card was scanned twice, remove this one.")
                 pull = Pull(id=new_id("p-"), seq=draft.seq, order=len(rows), opening_id=state.id, item=item, unit=unit, slot=slot,
                             valuation=self._value(item, transactions[state.id].date, given.value),
                             source_ref=given.source_ref, assigned_by=assigned_by, reasons=[r for r in reasons if r],
@@ -471,13 +495,14 @@ class OpeningService:
 
     def _assign_results(self, outcome: Outcome, assignments: List[Assignment],
                         preferred_id: Optional[str]) -> List[AssignResult]:
-        pulls = self.ledger.records("pull", Pull)
+        source = self.ledger.at(outcome.operation_id) if outcome.replayed else self.ledger  # the first answer again
+        pulls = source.records("pull", Pull)
         out = []
         for given, row in zip(assignments, outcome.result["rows"]):
             pull = pulls.get(row.get("pull_id") or "")
             result = AssignResult(row["status"], row["source_ref"], row.get("pull_id"),
                                   pull.opening_id if pull else row.get("opening_id"), pull.unit if pull else None,
-                                  warnings=row["warnings"])
+                                  warnings=row["warnings"], twin_id=row.get("twin_id"))
             if row["status"] in ("needs_choice", "ordinary"):
                 [result.suggestion] = self.suggest([(given.card, given.source_ref)], preferred_id=preferred_id)
             out.append(result)
@@ -682,6 +707,8 @@ class OpeningService:
                 info.unit_size = data.cards_per_pack
             if "language" in given:
                 info.plan["language"] = data.language
+            if data.contents_from_product and not self._list_from_product(draft, tx):
+                raise ConflictError("the product has no list of contents yet; enter it there first")
             if data.name is not None:
                 info.plan["product_name"] = data.name.strip() or info.plan.get("product_name")
             if data.method is not None:
@@ -720,6 +747,9 @@ class OpeningService:
         def change(draft: Draft) -> Dict[str, Any]:
             tx = self._opening(draft, opening_id)
             state = OpeningState.build(tx, [p for p in draft.pulls().values() if p.opening_id == tx.id])
+            if not tx.open.plan.get("fixed_cards") and self._list_from_product(draft, tx):
+                draft.put_transaction(tx)
+                state = OpeningState.build(tx, [p for p in draft.pulls().values() if p.opening_id == tx.id])
             entries = {e["slot"]: e for e in tx.open.plan.get("fixed_cards") or []}
             if not entries:
                 raise ConflictError("no list of contents is known for this product")
@@ -744,6 +774,25 @@ class OpeningService:
 
         return self.ledger.run("tick contents", change, summary=lambda r: f"Ticked off {_count(len(r['pull_ids']), 'card')}",
                                request_id=request_id, payload=[opening_id, slots], entity="opening", action="create")
+
+    @staticmethod
+    def _list_from_product(draft: Draft, tx: Transaction) -> bool:
+        """Use the product's list of contents, entered after this copy was opened. Cards already recorded
+        as fixed contents take their places on it."""
+        product = draft.all("product", SealedProduct).get(tx.open.plan.get("product_id") or "")
+        if product is None or not product.fixed_cards:
+            return False
+        tx.open.plan["fixed_cards"] = _contents(product)
+        tx.open.fixed_total, tx.open.fixed_slots = product.fixed_total, True
+        mine = sorted((p for p in draft.pulls().values() if p.opening_id == tx.id), key=lambda p: (p.seq, p.order))
+        state = OpeningState.build(tx, [p for p in mine if p.unit != 0])
+        for pull in mine:
+            if pull.unit == 0 and not pull.whole_unit:
+                pull = pull.model_copy(deep=True, update={"slot": state.free_slot(_card_of(pull))[1]})
+                draft.put("pull", pull.id, pull)
+                state.pulls.append(pull)
+                state.slot_counts[pull.slot] += 1
+        return True
 
     # ------------------------------------------------------------------ unopened packs
     def take_packs(self, opening_id: str, packs: int, *, product_id: Optional[str] = None,
@@ -928,8 +977,6 @@ class OpeningService:
             tx = self._opening(draft, opening_id)
             if not tx.open.finished:
                 raise ConflictError("this opening is still running")
-            if tx.open.plan.get("product_type") == "case":
-                raise ConflictError("a case is unpacked in one step; cancel it instead")
             tx.open.finished, tx.open.finished_on = False, None
             draft.put_transaction(tx)
             return {"id": tx.id}
@@ -940,7 +987,9 @@ class OpeningService:
     def cancel(self, opening_id: str, *, request_id: Optional[str] = None) -> Outcome:
         """The product was not opened after all: back to sealed, its cards become ordinary cards."""
         def change(draft: Draft) -> Dict[str, Any]:
-            self._opening(draft, opening_id)
+            found = draft.transactions().get(opening_id)
+            if found is None or found.type != "open":
+                raise NotFoundError(f"opening {opening_id} not found")
             mine = {p.id: p for p in draft.pulls().values() if p.opening_id == opening_id}
             self._release(draft, mine)
             draft.remove("tx", opening_id)
@@ -975,6 +1024,11 @@ class OpeningService:
                                    {p.id: book.lots[p.id].used > 0 for p in mine},
                                    {p.id for p in mine if book.lots[p.id].estimated}))
         return sorted(out, key=lambda v: max([v.transaction.seq, *(p.seq for p in v.pulls)]), reverse=True)
+
+
+def _contents(product: SealedProduct) -> List[Dict[str, Any]]:
+    return [{"slot": str(i), "item": c.item.model_dump(mode="json"), "quantity": c.quantity}
+            for i, c in enumerate(product.fixed_cards)]
 
 
 def _no_price(pull: Pull) -> bool:

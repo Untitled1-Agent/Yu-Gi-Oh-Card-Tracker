@@ -277,6 +277,15 @@ class LedgerService:
                 self._book = (version, build_book(self._parsed("tx", Transaction), self._parsed("pull", Pull)))
             return self._book[1]
 
+    def at(self, operation_id: str) -> "LedgerService":
+        """The ledger as it was right after an operation, to read only: what a repeated request answered."""
+        with self.journal.lock:
+            self._refresh()
+            op = self.journal.by_id.get(operation_id)
+            if op is None:
+                raise NotFoundError(f"operation {operation_id} not found")
+            return _Past(self, op.seq)
+
     # ------------------------------------------------------------------ writing
     def run(self, name: str, change: Callable[[Draft], Dict[str, Any]], *,
             summary: Union[str, Callable[[Dict[str, Any]], str]] = "", request_id: Optional[str] = None,
@@ -464,7 +473,16 @@ class LedgerService:
             draft.warnings.append(f"The price of {missing} {'line is' if missing == 1 else 'lines are'} missing, so shipping, "
                                   "fees and discounts are not spread yet; they stay with the order.")
         self._allocate(draft, tx, data.lines, previous)
+        self._warn_about_dates(draft, tx)
         return tx
+
+    def _warn_about_dates(self, draft: Draft, tx: Transaction) -> None:
+        """Copies can only leave after they came. Said, not refused: either date may be the wrong one."""
+        named = {source.lot for line in tx.lines for source in line.sources}
+        for lot in (self.book().lots.get(lot_id) for lot_id in named) if named else ():
+            if lot is not None and lot.date > tx.date:
+                draft.warnings.append(f"{lot.item.label or lot.item.key} was acquired on {lot.date}, after this entry ({tx.date}); "
+                                      "check the two dates.")
 
     @staticmethod
     def _extra_amount(extra: ExtraInput, data: TransactionInput) -> int:
@@ -557,6 +575,23 @@ class LedgerService:
         return sorted((lot for lot in self.book().lots.values()
                        if (kind is None or lot.item.kind == kind) and (key is None or lot.item.key == key)
                        and (not only_open or lot.remaining > 0)), key=lambda l: (l.date, l.seq, l.order))
+
+
+class _Past(LedgerService):
+    """Read-only state after one operation; built in memory, so for single answers only."""
+
+    def __init__(self, ledger: LedgerService, seq: int) -> None:
+        super().__init__(ledger.path)
+        for op in ledger.journal.operations[:seq]:
+            for key, value in op.changes.items():
+                if value is None:
+                    self.journal.records.pop(key, None)
+                else:
+                    self.journal.records[key] = value
+
+    def _refresh(self, writing: bool = False) -> None:
+        if writing:
+            raise ConflictError("the past cannot be changed")
 
 
 def _content(record: Optional[Raw]) -> Optional[Raw]:

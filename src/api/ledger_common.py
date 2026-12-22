@@ -14,7 +14,7 @@ from src.services.ledger import service as ledger
 from src.services.ledger.book import LedgerError
 from src.services.ledger.journal import JournalError, JournalFault
 from src.services.ledger.repair import RepairRefused
-from src.services.ledger.service import ConflictError, NotFoundError
+from src.services.ledger.service import ConflictError, LedgerService, NotFoundError, Outcome
 from src.services.sealed.openings import IncompleteOpening, MissingValues
 
 T = TypeVar("T")
@@ -84,6 +84,16 @@ async def incomplete_reads(request: Request, response: Response, allow_incomplet
     fault = await call(ledger.ledger_service.fault)
     if fault is not None:
         response.headers["X-Ledger-Incomplete"] = f"line {fault.line}"
+
+
+async def answer(outcome: Outcome, look: Callable[[LedgerService], T]) -> T:
+    """Show what was written. A repeated request whose entry is gone by now gets its first answer again."""
+    try:
+        return await call(look, ledger.ledger_service)
+    except HTTPException as exc:
+        if exc.status_code != 404 or not outcome.replayed:
+            raise
+    return await call(lambda: look(ledger.ledger_service.at(outcome.operation_id)))
 
 
 def ledger_router(tag: str) -> APIRouter:

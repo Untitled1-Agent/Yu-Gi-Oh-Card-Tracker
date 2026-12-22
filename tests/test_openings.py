@@ -274,6 +274,105 @@ def test_the_box_being_scanned_is_remembered_for_every_device(world):
         world.openings.scan_into(first)
 
 
+def test_a_chosen_box_that_does_not_fit_always_asks_and_says_why(world):
+    product_id = world.product(packs=1, cards=2)
+    world.stock(product_id, 3, "36.00")
+    chosen, other = world.start(product_id), world.start(product_id)
+    world.assign(card(20), opening_id=other)  # a pack in progress would otherwise decide by itself
+    placed = world.assign(card(1), card(2), card(3), preferred=chosen)  # the third card is one too many
+    assert [r.status for r in placed] == ["assigned", "assigned", "needs_choice"]
+    assert "every card of this product is already recorded" in placed[2].suggestion.reasons[0].lower()
+    assert placed[2].suggestion.opening_id == other  # offered, not taken
+    foreign = decide(world, card(1, "XYZ"), preferred=chosen)
+    assert foreign.decision == "choose" and not foreign.candidates and "cards of XYZ" in foreign.reasons[0]
+    world.openings.finish(chosen)
+    for gone in (chosen, "nonsense"):
+        found = decide(world, card(3), preferred=gone)
+        assert found.decision == "choose" and "not open (any more)" in found.reasons[0]
+        assert world.assign(card(3), preferred=gone)[0].status == "needs_choice"
+    # The remembered choice is asked about in the same way while that box is full.
+    third = world.start(product_id)
+    world.openings.scan_into(third)
+    assert [s.decision for s in world.openings.suggest([(card(n), None) for n in (4, 5, 6)])] == ["auto", "auto", "choose"]
+    assert len(world.view(other).pulls) == 1
+
+
+def test_a_scan_that_was_taken_out_is_never_claimed_again_by_itself(world):
+    opening = world.running_box()
+    world.assign(card(1), card(2))
+    world.openings.release(["scan-1"])
+    for service in (world.openings, OpeningService(LedgerService(world.path))):
+        [found] = service.suggest([(card(1), "scan-1")])
+        assert (found.decision, found.preselected, found.opening_id) == ("choose", None, opening)
+        assert "before" in found.reasons[0]
+    again = [Assignment(card=card(1), source_ref="scan-1")]
+    assert world.openings.assign(again)[1][0].status == "needs_choice"
+    world.openings.assign([again[0].model_copy(update={"opening_id": opening})])  # the owner may
+    assert len(world.view(opening).pulls) == 2
+    world.openings.cancel(opening)
+    world.start(world.products.stock()[0].product.id)
+    assert decide(world, card(2), ref="scan-2").decision == "choose"
+    assert decide(world, card(2), ref="scan-new").decision == "auto"
+
+
+def test_the_same_card_twice_in_a_pack_is_recorded_with_a_hint(world):
+    opening = world.running_box()
+    first, second = world.assign(card(1), card(1))
+    assert (first.warnings, first.twin_id) == ([], None)
+    assert second.status == "assigned" and second.twin_id == first.pull_id and "already in pack 1" in second.warnings[0]
+    assert decide(world, card(1)).twin_id and decide(world, card(1)).decision == "auto"
+    world.openings.release([second.pull_id])
+    assert len(world.view(opening).pulls) == 1
+    world.assign(card(2), card(3), card(4))
+    assert decide(world, card(1)).twin_id is None  # the next pack may well hold it again
+
+
+@pytest.mark.parametrize("entered, region, language", [("GB", "EN", "EN"), ("CN", "SC", "ZH"), ("TC", "TC", "ZH"), ("AE", "AE", "AE")])
+def test_a_box_language_has_one_name_whatever_was_entered(world, entered, region, language):
+    opening = world.running_box(language=entered)
+    assert world.view(opening).transaction.open.plan["language"] == language
+    assert decide(world, card(1, region=region)).decision == "auto"
+    assert decide(world, card(1, region="DE")).decision == "none"
+
+
+def test_an_unpacked_case_holds_no_cards(world):
+    box = world.product()
+    case = world.products.create(ProductInput(name="Case", type="case", boxes_per_case=3, contains_product_id=box)).result["id"]
+    world.stock(case, 1, "90.00")
+    unpacked = world.openings.unpack_case(case, date="2026-12-02").result["id"]
+    opening = world.start(box)
+    world.assign(card(1), opening_id=opening)
+    before = dict(world.ledger.journal.records)
+    for attempt in (lambda: world.assign(card(2), opening_id=unpacked), lambda: world.openings.move(["scan-1"], unpacked),
+                    lambda: world.openings.change(unpacked, OpeningChange(packs=5)), lambda: world.openings.reopen(unpacked),
+                    lambda: world.openings.set_pack(unpacked, 0), lambda: world.openings.tick_fixed(unpacked)):
+        with pytest.raises(ConflictError, match="only be cancelled"):
+            attempt()
+    assert world.ledger.journal.records == before and len(world.view(unpacked).pulls) == 3
+    world.openings.cancel(opening)
+    world.openings.cancel(unpacked)
+    assert world.ledger.lots(key=case)[0].remaining == 1
+
+
+def test_a_list_of_contents_can_be_entered_after_opening(world):
+    deck = dict(name="Test Deck", type="structure_deck", set_codes=["TSD"])
+    product_id = world.products.create(ProductInput(**deck, fixed_count=4)).result["id"]
+    world.stock(product_id)
+    opening = world.start(product_id)
+    world.assign(card(1, "TSD"), card(9, "TSD"))
+    with pytest.raises(ConflictError, match="no list of contents"):
+        world.openings.change(opening, OpeningChange(contents_from_product=True))
+    contents = [FixedCard(item=card(1, "TSD").item(), quantity=2), FixedCard(item=card(2, "TSD").item())]
+    world.products.update(product_id, ProductInput(**deck, fixed_cards=contents))
+    world.openings.change(opening, OpeningChange(contents_from_product=True))
+    view = world.view(opening)
+    assert sorted(str(p.slot) for p in view.pulls) == ["0", "None"]  # card 9 is not on the list: an extra card
+    assert (view.result.progress.fixed.count, view.result.progress.fixed.size, view.result.progress.fixed_extra) == (1, 3, 1)
+    world.ledger.undo()
+    world.openings.tick_fixed(opening)  # ticking off asks for the list by itself
+    assert world.view(opening).result.progress.fixed.count == 3 and len(world.view(opening).pulls) == 4
+
+
 def test_a_forgotten_choice_ends_by_itself(world, monkeypatch):
     opening = world.running_box()
     world.openings.scan_into(opening)

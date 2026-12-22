@@ -9,6 +9,9 @@ itself), was sold in the card's language, and still has room for a card. Then:
 * neither, but such an ordered copy exists: ``choose``, the likelier answer ``preselected``;
 * neither, and one product fits: ``auto``; several fit: ``choose``;
 * a language that is not known or unlike the cards before: ``choose``;
+* the owner chose a product and the card does not fit it (full, finished, another set):
+  ``choose``, with the reason. Never silently another product;
+* the scan was taken out of a product before: ``choose``, never claimed again by itself;
 * no fit: ``none``, an ordinary card. ``orders`` and ``closed`` say whether it could be an
   ordered copy or come from a product that is still marked as sealed. Never automatic.
 
@@ -27,7 +30,7 @@ from typing import Dict, Iterable, List, Literal, Optional, Tuple
 
 from src.services.ledger.book import Lot, Progress, opening_progress
 from src.services.ledger.model import OpenInfo, Pull, Transaction
-from src.services.sealed.yugioh import CardInput, code_language, same_printing, set_prefix
+from src.services.sealed.yugioh import CardInput, code_language, same_language, same_printing, set_prefix
 
 Decision = Literal["auto", "choose", "none", "assigned", "from_order"]
 LEARN_LANGUAGE_AFTER = 3  # recorded cards that agree before they speak for the box
@@ -58,7 +61,7 @@ class OpeningState:
 
     @property
     def language(self) -> Optional[str]:
-        return self.info.plan.get("language")
+        return same_language(self.info.plan.get("language"))
 
     def free_slot(self, card: CardInput) -> Tuple[bool, Optional[str]]:
         """(the fixed contents list this card, a slot that is still free)."""
@@ -104,6 +107,7 @@ class Suggestion:
     orders: List["OrderedCopy"] = field(default_factory=list)
     preselected: Optional[Literal["opening", "order"]] = None  # for "choose"
     closed: List["ClosedProduct"] = field(default_factory=list)
+    twin_id: Optional[str] = None  # the same printing is already recorded in this very pack
 
 
 @dataclass
@@ -128,6 +132,13 @@ class ClosedProduct:
     language: Optional[str]
     copies: int
     lot_id: str
+
+
+def twin(state: OpeningState, card: CardInput, unit: Optional[int]) -> Optional[Pull]:
+    """The same printing in the same pack: possible, but more often one card scanned twice."""
+    wanted = card.item()
+    return next((p for p in state.pulls if unit and p.unit == unit and not p.whole_unit and (
+        p.item.key == wanted.key or same_printing(p.item.info, wanted.info))), None)
 
 
 def place(state: OpeningState, card: CardInput) -> Tuple[Optional[int], Optional[str], str]:
@@ -169,7 +180,7 @@ def _language_check(state: OpeningState, card: CardInput, chosen: bool,
 
 
 def card_language(card: CardInput) -> Optional[str]:
-    return code_language(card.set_code) or card.language
+    return code_language(card.set_code) or same_language(card.language)
 
 
 def ordered_copies(card: CardInput, lots: Iterable[Lot], names: Dict[str, str]) -> List[OrderedCopy]:
@@ -177,8 +188,8 @@ def ordered_copies(card: CardInput, lots: Iterable[Lot], names: Dict[str, str]) 
     item, language, out = card.item(), card_language(card), []
     for lot in lots:
         other = lot.item
-        if lot.expected < 1 or other.kind != "card" or other.facets.get("language", language) != (
-                language or other.facets.get("language")):
+        speaks = same_language(other.facets.get("language"))
+        if lot.expected < 1 or other.kind != "card" or (speaks and language and speaks != language):
             continue
         if other.key == item.key or same_printing(other.info, item.info):
             out.append(OrderedCopy(lot.id, lot.transaction_id, names.get(lot.transaction_id) or "an order", lot.date,
@@ -187,8 +198,10 @@ def ordered_copies(card: CardInput, lots: Iterable[Lot], names: Dict[str, str]) 
 
 
 def suggest(card: CardInput, states: Iterable[OpeningState], orders: Iterable[OrderedCopy] = (),
-            preferred_id: Optional[str] = None, closed: Iterable[ClosedProduct] = ()) -> Suggestion:
-    """``orders``: from :func:`ordered_copies`; ``closed``: sealed products that could contain the card."""
+            preferred_id: Optional[str] = None, closed: Iterable[ClosedProduct] = (),
+            released: bool = False) -> Suggestion:
+    """``orders``: from :func:`ordered_copies`; ``closed``: sealed products that could contain the card;
+    ``released``: this scan was assigned before and taken out again."""
     fits: List[Tuple[OpeningState, Candidate, bool]] = []
     rejected: List[Rejection] = []
     expected, sealed = list(orders), list(closed)
@@ -224,13 +237,20 @@ def suggest(card: CardInput, states: Iterable[OpeningState], orders: Iterable[Or
             weight += 20
         fits.append((state, Candidate(state.id, state.name, unit, slot, weight, reasons, [caution] if caution else [],
                                       progress.units_unopened, progress.cards_left), in_progress))
+    refused = None  # why the card is not simply recorded in the product the owner chose
+    if preferred_id is not None and not any(c.opening_id == preferred_id for _, c, _ in fits):
+        why = next((r for r in rejected if r.opening_id == preferred_id), None)
+        refused = f"You are scanning into {why.name}, but: {why.reason}" if why else \
+            "The product you are scanning into is not open (any more)."
     if not fits:
-        reasons = ["No opened product with cards left fits this card."]
+        reasons = [refused] if refused else []
+        reasons.append("No opened product with cards left fits this card.")
         if expected:
             reasons.append(_order_note(expected))
         reasons += [f"{c.name} is still marked as sealed and could contain it." for c in sealed]
         _share(expected, 1.0)
-        return Suggestion("none", rejected=rejected, reasons=reasons, orders=expected, closed=sealed)
+        return Suggestion("choose" if refused else "none", rejected=rejected, reasons=reasons, orders=expected, closed=sealed,
+                          preselected="order" if refused and expected else None)
 
     fits.sort(key=lambda f: (f[1].opening_id == preferred_id, f[2], f[0].last_used), reverse=True)
     state, best, busy = fits[0]
@@ -246,14 +266,22 @@ def suggest(card: CardInput, states: Iterable[OpeningState], orders: Iterable[Or
         candidate.likelihood = round(candidate.likelihood / total, 2)
     _share(expected, weight / total)
     candidates = [candidate for _, candidate, _ in fits]
-    decision: Decision = "auto" if clear and not best.cautions else "choose"
-    reasons = list(best.reasons) + list(best.cautions)
+    decision: Decision = "auto" if clear and not best.cautions and not refused and not released else "choose"
+    reasons = [refused] if refused else []
+    if released:
+        reasons.append("You took this scan out of an opened product before.")
+    reasons += best.reasons + best.cautions
+    double = twin(state, card, best.unit)
+    if double is not None:
+        reasons.append(f"The same printing is already in pack {best.unit}; was the card scanned twice?")
     if expected:
         reasons.append(_order_note(expected))
     if len(fits) > 1 and not known:
         reasons.append(f"{len(candidates)} opened products fit; please check.")
+    first = "order" if order_first else None if released else "opening"
     return Suggestion(decision, best.opening_id, best.unit, best.slot, candidates, rejected, reasons, orders=expected,
-                      preselected=None if decision == "auto" else "order" if order_first else "opening", closed=sealed)
+                      preselected=None if decision == "auto" else first, closed=sealed,
+                      twin_id=double.id if double else None)
 
 
 def _order_note(orders: List[OrderedCopy]) -> str:

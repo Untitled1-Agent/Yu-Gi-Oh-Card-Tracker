@@ -344,3 +344,40 @@ def test_waiting_extras_are_visible_over_http(api):
     assert made["warnings"] and order["total"] is None
     found = ok(api("GET", "/ledger/balance", scope="read"))
     assert (found["not_spread"], found["not_spread_unknown"], found["acquired"], found["difference"]) == ("-5.00", 0, "-3.00", "0.00")
+
+
+def test_a_repeated_request_gets_its_first_answer_even_if_the_entry_is_gone(api):
+    order = {"type": "buy", "date": "2026-12-01", "lines": [{"item": dump(thing("a")), "quantity": 1, "amount": "1.00"}]}
+    first = ok(api("POST", "/ledger/transactions", order, key="order"), 201)
+    ok(api("DELETE", f"/ledger/transactions/{first['transaction']['id']}"))
+    again = ok(api("POST", "/ledger/transactions", order, key="order"), 201)
+    assert again == {**first, "replayed": True}
+    assert ok(api("GET", "/ledger/transactions", scope="read"))["transactions"] == []
+
+    product = {"name": "Test Box", "type": "booster_box", "set_codes": ["TDE"], "packs_per_box": 2, "cards_per_pack": 2}
+    made = ok(api("POST", "/sealed/products", product, key="product"), 201)
+    product_id = made["product"]["product"]["id"]
+    stock = ok(api("POST", f"/sealed/products/{product_id}/stock", {"quantity": 1, "date": "2026-12-01", "total": "9.00"}), 201)
+    opening = {"product_id": product_id, "date": "2026-12-05"}
+    opened = ok(api("POST", "/openings", opening, key="open"), 201)
+    cards = {"cards": [{"card": dump(card(1)), "source_ref": "s1"}]}
+    placed = ok(api("POST", "/openings/assign", cards, key="cards"))
+    ok(api("DELETE", f"/openings/{opened['opening']['id']}"))
+    assert ok(api("POST", "/openings", opening, key="open"), 201) == {**opened, "replayed": True}
+    repeated = ok(api("POST", "/openings/assign", cards, key="cards"))
+    assert repeated["replayed"] and repeated["results"] == placed["results"]
+    ok(api("DELETE", f"/ledger/transactions/{stock['transaction_id']}"))
+    ok(api("DELETE", f"/sealed/products/{product_id}"))
+    assert ok(api("POST", "/sealed/products", product, key="product"), 201)["product"]["product"]["id"] == product_id
+
+
+def test_dates_in_filters_are_checked(api):
+    assert api("GET", "/ledger/transactions", scope="read", since="banana").status_code == 422
+    assert ok(api("GET", "/ledger/transactions", scope="read", since="2026-12-01", until="2026-12-31"))["transactions"] == []
+
+
+def test_a_restore_preview_counts_the_ledger(world):
+    from src.services.backup_service import entity_counts
+
+    world.product()
+    assert entity_counts({"ledger/journal.jsonl": world.path})["ledger_operations"] == 1

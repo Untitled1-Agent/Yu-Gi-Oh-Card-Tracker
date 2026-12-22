@@ -509,6 +509,7 @@ class SuggestionOut(BaseModel):
     orders: List[OrderedCopyOut]  # also expected from an order, whatever the decision is
     preselected: Optional[Literal["opening", "order"]]  # the likelier answer when the decision is "choose"
     closed_products: List[ClosedProductOut]
+    same_in_pack: Optional[str]  # pull id of the same printing in that pack: perhaps scanned twice
 
     @classmethod
     def of(cls, found: Suggestion, source_ref: Optional[str]) -> "SuggestionOut":
@@ -523,7 +524,8 @@ class SuggestionOut(BaseModel):
                                           copies=o.copies, likelihood=o.likelihood) for o in found.orders],
                    preselected=found.preselected,
                    closed_products=[ClosedProductOut(product_id=c.product_id, name=c.name, language=c.language,
-                                                     copies=c.copies, lot_id=c.lot_id) for c in found.closed])
+                                                     copies=c.copies, lot_id=c.lot_id) for c in found.closed],
+                   same_in_pack=found.twin_id)
 
 
 class ScanTargetOut(BaseModel):
@@ -542,12 +544,13 @@ class AssignResultOut(BaseModel):
     pack: Optional[int]
     pull_id: Optional[str]
     warnings: List[str]
+    same_in_pack: Optional[str]  # the same printing was already in this pack; to undo, release ``pull_id``
     suggestion: Optional[SuggestionOut]
 
     @classmethod
     def of(cls, result: AssignResult) -> "AssignResultOut":
         return cls(source_ref=result.source_ref, status=result.status, opening_id=result.opening_id, pack=result.pack,
-                   pull_id=result.pull_id, warnings=result.warnings,
+                   pull_id=result.pull_id, warnings=result.warnings, same_in_pack=result.twin_id,
                    suggestion=SuggestionOut.of(result.suggestion, result.source_ref) if result.suggestion else None)
 
 

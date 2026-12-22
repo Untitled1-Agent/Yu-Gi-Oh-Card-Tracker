@@ -9,7 +9,7 @@ from fastapi import Header, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.api.ledger_common import IdempotencyKey, call, change_fields, ledger_router
+from src.api.ledger_common import IdempotencyKey, answer, call, change_fields, ledger_router
 from src.api.ledger_views import (
     AssignOut, AssignResultOut, CardsChangeOut, OpeningChangeOut, OpeningDetail, OpeningEventOut, OpeningList,
     OpeningOut, RemovedOut, ScanTargetOut, SuggestionList, SuggestionOut, event_out, opening_out,
@@ -30,7 +30,8 @@ class _Input(BaseModel):
 
 
 async def _changed(outcome: Outcome, opening_id: Optional[str] = None) -> OpeningChangeOut:
-    view = await call(openings.opening_service.view, opening_id or outcome.result["id"])
+    wanted = opening_id or outcome.result["id"]
+    view = await answer(outcome, lambda service: openings.OpeningService(service).view(wanted))
     return OpeningChangeOut(**change_fields(outcome), opening=opening_out(view, detail=True))
 
 

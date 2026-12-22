@@ -15,13 +15,22 @@ from src.services.ledger.model import ItemRef
 GAME = "yugioh"
 
 
+_SAME_LANGUAGE = {"GB": "EN", "CN": "ZH", "TC": "ZH", "SC": "ZH"}
+
+
+def same_language(code: Optional[str]) -> Optional[str]:
+    """One code per language: cards say EN and ZH, whatever a product was entered with."""
+    return _SAME_LANGUAGE.get(code.upper(), code.upper()) if code else None
+
+
 def check_language(value: Optional[str]) -> Optional[str]:
+    """A known language code in the form used everywhere (``GB`` -> ``EN``, ``TC`` -> ``ZH``)."""
     if value is None or not value.strip():
         return None
     code = value.strip().upper()
     if code not in LANGUAGE_COUNTRY_MAP:
         raise ValueError(f"language must be one of {', '.join(sorted(LANGUAGE_COUNTRY_MAP))}")
-    return code
+    return same_language(code)
 
 
 class CardInput(BaseModel):

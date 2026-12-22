@@ -175,6 +175,12 @@ def test_sales_do_not_use_later_purchases_or_other_conditions(world):
     assert world.ledger.get(sale).lines[0].unknown_quantity == 1
 
 
+def test_a_sale_before_its_named_purchase_is_pointed_out(world):
+    lot = world.ledger.record(tx("buy", line("a", 1, "1.00"), date="2026-12-10")).result["id"] + ":1"
+    sale = world.ledger.record(tx("sell", line("a", 1, "2.00", sources=[{"lot": lot, "quantity": 1}]), date="2026-01-01"))
+    assert "acquired on 2026-12-10, after this entry" in sale.warnings[0]
+
+
 def test_foreign_currency_uses_the_stored_rate_once(world):
     # 10.00 + 5.01 USD at 0.9 = 13.509 -> 13.51 EUR for the order, then divided 9.00 / 4.51.
     order = world.ledger.record(tx("buy", line("a", 1, "10.00"), line("b", 1, "5.01"), currency="USD",

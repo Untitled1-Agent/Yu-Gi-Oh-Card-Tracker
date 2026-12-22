@@ -8,11 +8,11 @@ from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.api import common
-from src.api.ledger_common import IdempotencyKey, call, change_fields, ledger_router
+from src.api.ledger_common import IdempotencyKey, answer, call, change_fields, ledger_router
 from src.api.ledger_views import (
     ChangeOut, FixedCardProposal, OpeningChangeOut, ProductChange, ProductList, ProductOut, RemovedOut, opening_out,
 )
-from src.services.ledger.service import Amount, NotFoundError
+from src.services.ledger.service import Amount, NotFoundError, Outcome
 from src.services.sealed import openings, products
 from src.services.sealed.products import FixedCard, ProductInput
 from src.services.sealed.yugioh import CardInput, set_prefix
@@ -20,16 +20,22 @@ from src.services.sealed.yugioh import CardInput, set_prefix
 router = ledger_router("sealed")
 
 
-def _rows(product_id: Optional[str] = None, with_prices: bool = True) -> List[ProductOut]:
-    rows = products.product_service.stock(day=date_type.today().isoformat(), with_prices=with_prices)
+def _rows(product_id: Optional[str] = None, with_prices: bool = True, *,
+          service: Optional[products.ProductService] = None) -> List[ProductOut]:
+    rows = (service or products.product_service).stock(day=date_type.today().isoformat(), with_prices=with_prices)
     return [ProductOut.of(row) for row in rows if product_id in (None, row.product.id)]
 
 
-def _one(product_id: str) -> ProductOut:
-    rows = _rows(product_id)
+def _one(product_id: str, service: Optional[products.ProductService] = None) -> ProductOut:
+    rows = _rows(product_id, service=service)
     if not rows:
         raise NotFoundError(f"product {product_id} not found")
     return rows[0]
+
+
+async def _answer(outcome: Outcome, product_id: str) -> ProductOut:
+    now = products.product_service
+    return await answer(outcome, lambda ledger: _one(product_id, now if ledger is now.ledger else products.ProductService(ledger)))
 
 
 @router.get("/sealed/products", response_model=ProductList)
@@ -41,7 +47,7 @@ async def list_products(prices: bool = True) -> ProductList:
 async def create_product(data: ProductInput, key: Optional[str] = IdempotencyKey) -> ProductChange:
     """Add a product. ``missing`` in the answer lists contents still to be entered."""
     outcome = await call(products.product_service.create, data, request_id=key)
-    return ProductChange(**change_fields(outcome), product=await call(_one, outcome.result["id"]))
+    return ProductChange(**change_fields(outcome), product=await _answer(outcome, outcome.result["id"]))
 
 
 @router.get("/sealed/products/{product_id}", response_model=ProductOut)
@@ -53,7 +59,7 @@ async def get_product(product_id: str) -> ProductOut:
 async def update_product(product_id: str, data: ProductInput, key: Optional[str] = IdempotencyKey) -> ProductChange:
     """Replace a product's details. Openings keep the contents they were started with."""
     outcome = await call(products.product_service.update, product_id, data, request_id=key)
-    return ProductChange(**change_fields(outcome), product=await call(_one, product_id))
+    return ProductChange(**change_fields(outcome), product=await _answer(outcome, product_id))
 
 
 @router.delete("/sealed/products/{product_id}", response_model=RemovedOut)
@@ -84,7 +90,7 @@ class StockChange(ChangeOut):
 async def add_stock(product_id: str, data: StockInput, key: Optional[str] = IdempotencyKey) -> StockChange:
     """Add copies. Purchases with shipping or several items go to ``POST /ledger/transactions``."""
     outcome = await call(products.product_service.add_stock, product_id, request_id=key, **data.model_dump())
-    return StockChange(**change_fields(outcome), transaction_id=outcome.result["id"], product=await call(_one, product_id))
+    return StockChange(**change_fields(outcome), transaction_id=outcome.result["id"], product=await _answer(outcome, product_id))
 
 
 class UnpackInput(BaseModel):
@@ -99,7 +105,7 @@ class UnpackInput(BaseModel):
 async def unpack_case(product_id: str, data: UnpackInput, key: Optional[str] = IdempotencyKey) -> OpeningChangeOut:
     """Turn one case into its sealed boxes, each with an equal share of the cost."""
     outcome = await call(openings.opening_service.unpack_case, product_id, request_id=key, **data.model_dump())
-    view = await call(openings.opening_service.view, outcome.result["id"])
+    view = await answer(outcome, lambda service: openings.OpeningService(service).view(outcome.result["id"]))
     return OpeningChangeOut(**change_fields(outcome), opening=opening_out(view, detail=True))
 
 
