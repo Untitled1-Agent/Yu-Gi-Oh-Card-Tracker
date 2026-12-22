@@ -5,7 +5,8 @@ import re
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
-from src.core.constants import CARD_CONDITIONS, RARITY_ABBREVIATIONS
+from src.core import rarities
+from src.core.constants import CARD_CONDITIONS
 from src.core.models import StorageDefinition
 
 
@@ -109,30 +110,6 @@ _LANGUAGE_ALIASES: Dict[str, str] = {
     "sc": "SC",
 }
 
-_RARITY_ALIAS_MAP: Dict[str, str] = {abbr.lower(): full for full, abbr in RARITY_ABBREVIATIONS.items()}
-_RARITY_ALIAS_MAP.update({full.lower(): full for full in RARITY_ABBREVIATIONS.keys()})
-_RARITY_ALIAS_MAP.update({
-    "sur": "Super Rare",
-    "scr": "Secret Rare",
-    "ser": "Secret Rare",
-    "utr": "Ultimate Rare",
-    "pscr": "Prismatic Secret Rare",
-    "qscr": "Quarter Century Secret Rare",
-    "qcscr": "Quarter Century Secret Rare",
-    "qcr": "Quarter Century Secret Rare",
-    "ur": "Ultra Rare",
-    "sr": "Super Rare",
-    "c": "Common",
-    "r": "Rare",
-    "gr": "Ghost Rare",
-    "str": "Starlight Rare",
-    "cr": "Collector's Rare",
-    "pgr": "Premium Gold Rare",
-    "gscr": "Gold Secret Rare",
-    "gur": "Gold Rare",
-    "spr": "Short Print",
-    "sp": "Short Print",
-})
 
 
 def normalize_condition(raw: Optional[str], default: str = "Near Mint") -> str:
@@ -173,9 +150,9 @@ def normalize_rarity(raw: Optional[str]) -> str:
         return ""
     # Strip surrounding parentheses like "(UR)"
     unwrapped = cleaned.strip("() ").strip()
-    mapped = _RARITY_ALIAS_MAP.get(unwrapped.lower())
-    if mapped:
-        return mapped
+    known = rarities.find(unwrapped)
+    if known:
+        return known.name
     return unwrapped
 
 

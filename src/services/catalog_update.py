@@ -26,7 +26,6 @@ Field rules (conservative, see ``docs/Catalog.md``):
 from __future__ import annotations
 
 import html
-import functools
 import json
 import logging
 import os
@@ -35,6 +34,7 @@ import tempfile
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from src.core import rarities
 from src.core.file_locks import lock_for
 
 logger = logging.getLogger(__name__)
@@ -228,27 +228,10 @@ PATTERNS_PER_QUERY = 2  # Yugipedia refuses larger wildcard disjunctions (query 
 NAMES_PER_QUERY = 10
 
 
-# Real rarities the app's lists lack (#640 review): Pharaoh's Rare (25th Anniversary), Grand Master Rare.
-EXTRA_RARITIES = ("Pharaoh's Rare", "Grand Master Rare")
-
-
-@functools.lru_cache(maxsize=1)
-def known_rarities() -> Dict[str, str]:
-    """lower-case name -> canonical name of every rarity the app knows."""
-    from src.core.constants import RARITY_ABBREVIATIONS, RARITY_RANKING
-    from src.services.image_sync import RARITY_ABBR
-
-    names = {n.lower(): n for n in list(RARITY_ABBREVIATIONS) + list(RARITY_RANKING)}
-    for name in RARITY_ABBR:
-        names.setdefault(name, name.title().replace("'S", "'s"))
-    for name in EXTRA_RARITIES:
-        names.setdefault(name.lower(), name)
-    return names
-
-
 def normalize_rarity(rarity: Optional[str]) -> Optional[str]:
     """Canonical rarity name, or None for an unknown one ("2", "New", ...)."""
-    return known_rarities().get((rarity or "").strip().lower())
+    known = rarities.find(rarity)
+    return known.name if known else None
 
 
 def code_pattern(code: str) -> Optional[str]:

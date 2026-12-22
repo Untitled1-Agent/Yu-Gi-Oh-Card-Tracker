@@ -47,6 +47,7 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 from urllib.parse import urlsplit
 
+from src.core import rarities
 from src.core.file_locks import lock_for
 
 logger = logging.getLogger(__name__)
@@ -82,20 +83,6 @@ ATTRIBUTION = {
 }
 SOURCES = ("ygoprodeck", "ygoresources", "yugipedia")
 
-# Rarity names -> Yugipedia file-name abbreviations (used when the catalog has no rarity code).
-RARITY_ABBR = {
-    "common": "C", "short print": "SP", "super short print": "SSP", "rare": "R", "super rare": "SR",
-    "ultra rare": "UR", "secret rare": "ScR", "ultimate rare": "UtR", "ghost rare": "GR",
-    "gold rare": "GUR", "gold secret rare": "GScR", "premium gold rare": "PGR", "platinum rare": "PlR",
-    "platinum secret rare": "PlScR", "prismatic secret rare": "PScR", "quarter century secret rare": "QCScR",
-    "starlight rare": "StR", "collector's rare": "CR", "collectors rare": "CR", "starfoil rare": "SFR",
-    "shatterfoil rare": "SHR", "mosaic rare": "MSR", "parallel rare": "PR", "ultra parallel rare": "UPR",
-    "ghost/gold rare": "GGR", "10000 secret rare": "10000ScR", "duel terminal normal parallel rare": "DNPR",
-    "duel terminal rare parallel rare": "DRPR", "duel terminal super parallel rare": "DSPR",
-    "duel terminal ultra parallel rare": "DUPR", "prismatic ultimate rare": "PUR",
-    "prismatic collector's rare": "PCR", "ultra secret rare": "UScR", "extra secret rare": "EScR",
-    "normal parallel rare": "NPR", "super parallel rare": "SPR", "secret parallel rare": "ScPR",
-}
 EDITION_RANK = {"1E": 0, "UE": 1, "LE": 2}
 
 FILENAME_RE = re.compile(r"^(?P<id>[0-9]{1,12})(?P<high>_high)?\.(?P<ext>jpg|png)$")
@@ -389,9 +376,9 @@ def split_set_code(set_code: str) -> Optional[Tuple[str, str]]:
 def rarity_abbr(rarity: Optional[str], rarity_code: Optional[str]) -> Optional[str]:
     """Yugipedia's rarity abbreviation. The rarity name wins: YGOPRODeck's codes differ
     from Yugipedia's for several rarities (``(PS)`` is Yugipedia's ``PlScR``)."""
-    named = RARITY_ABBR.get((rarity or "").strip().lower())
+    named = rarities.find(rarity)
     if named:
-        return named
+        return named.yugipedia_short
     code = (rarity_code or "").strip().strip("()").strip()
     return code or None
 
