@@ -150,11 +150,16 @@ def test_money_adds_up_whatever_happens(world, seed):
         book = ledger.book()
         balance = book.balance()
         assert balance["difference"] == 0
-        assert balance["acquired"] == sum(paid(entry) for entry in ledger.list(type="buy"))
+        assert balance["acquired"] + balance["discounts_waiting"] == sum(paid(entry) for entry in ledger.list(type="buy"))
         assert all(lot.cost is None or lot.cost >= 0 for lot in book.lots.values()), step.__name__
         for view in views():
             result = view.result
             if result.cost is not None:
+                if result.split_rule == "unknown":
+                    assert result.not_shared == result.cost and set(view.costs.values()) <= {None}
+                    assert result.progress.unit_size is None and not any(u.count for u in result.progress.units)
+                    continue
+                assert result.not_shared == 0
                 parts = [result.recorded_cost, result.unopened_cost, result.unrecorded_cost or 0, result.taken_cost]
                 assert sum(parts) == result.cost and min(parts) >= 0 and 0 <= result.fixed_cost <= result.cost
                 back = sum(book.lots[p.id].refunded for p in view.pulls)  # for a box out of a case

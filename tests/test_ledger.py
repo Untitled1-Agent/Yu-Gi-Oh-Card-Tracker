@@ -81,7 +81,7 @@ def test_shipping_is_spread_by_value_and_sales_take_the_oldest_copies(world):
     assert sum(m.result for m in moves) == 800
     assert world.ledger.book().balance() == {
         "acquired": 2450, "not_spread": 0, "refunded": 0, "in_stock": 550, "on_the_way": 0, "sold": 1900, "lost": 0, "unopened_packs": 0,
-        "unrecorded_cards": 0, "difference": 0}
+        "unrecorded_cards": 0, "not_shared": 0, "difference": 0, "discounts_waiting": 0}
 
 
 def test_a_sale_can_name_another_purchase(world):
@@ -112,7 +112,14 @@ def test_extras_wait_until_every_line_has_a_price(world):
     order_id, book = order.result["id"], world.ledger.book()
     assert book.lots[f"{order_id}:1"].cost is None and book.lots[f"{order_id}:2"].cost == 200
     assert book.not_spread == {order_id: -400}
-    assert (book.balance()["acquired"], book.balance()["not_spread"], book.balance()["difference"]) == (-200, -400, 0)
+    # The discount stands apart: 2.00 is known, and nothing was "acquired" for less than nothing.
+    known = book.balance()
+    assert (known["acquired"], known["not_spread"], known["discounts_waiting"], known["difference"]) == (200, 0, -400, 0)
+    assert book.lots[f"{order_id}:2"].provisional, "its cost changes with the missing price"
+    paid = world.ledger.record(tx("buy", line("p", 1), line("q", 1, "2.00"), extras=extras[:1])).result["id"]
+    known = world.ledger.book().balance()  # shipping that waits is money paid
+    assert (known["acquired"], known["not_spread"], known["discounts_waiting"], known["difference"]) == (500, 100, -400, 0)
+    world.ledger.void(paid)
     # Orders without any price, one of them without an exchange rate: counted, never taken for zero.
     lost = world.ledger.record(tx("buy", line("z", 1), currency="USD", extras=extras[:1])).result["id"]
     world.ledger.record(tx("buy", line("z", 1), currency="USD"))  # nothing waits here

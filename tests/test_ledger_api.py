@@ -28,6 +28,7 @@ LEDGER_SCOPE_TABLE = {
     ("GET", "/api/v1/ledger/balance"): "read",
     ("GET", "/api/v1/ledger/status"): "read",
     ("GET", "/api/v1/ledger/repair"): "admin",
+    ("POST", "/api/v1/ledger/missing/accept"): "admin",
     ("POST", "/api/v1/ledger/repair"): "admin",
     ("GET", "/api/v1/ledger/operations"): "read",
     ("POST", "/api/v1/ledger/undo"): "write",
@@ -309,7 +310,8 @@ def test_a_damaged_ledger_answers_clearly_and_can_be_repaired_over_http(api, wor
     for key in "abc":
         ok(api("POST", "/ledger/transactions", {"type": "buy", "date": "2026-12-01", "lines": [
             {"item": dump(thing(key)), "quantity": 1, "amount": "1.00"}]}), 201)
-    assert ok(api("GET", "/ledger/status", scope="read")) == {"state": "ok", "entries": 3, "line": None, "reason": ""}
+    assert ok(api("GET", "/ledger/status", scope="read")) == {
+        "state": "ok", "entries": 3, "line": None, "reason": "", "missing": [], "missing_token": None}
     with open(world.path, "rb") as handle:
         first, _, third = handle.read().splitlines()
     with open(world.path, "wb") as handle:
@@ -352,7 +354,52 @@ def test_waiting_extras_are_visible_over_http(api):
     assert (order["extras"][0]["amount"], order["extras_not_spread"], order["lines_without_price"]) == ("-5.00", True, 1)
     assert made["warnings"] and order["total"] is None
     found = ok(api("GET", "/ledger/balance", scope="read"))
-    assert (found["not_spread"], found["not_spread_unknown"], found["acquired"], found["difference"]) == ("-5.00", 0, "-3.00", "0.00")
+    assert (found["not_spread"], found["discounts_waiting"], found["acquired"], found["difference"]) == ("0.00", "-5.00", "2.00", "0.00")
+
+
+def _buy_over_http(api, *keys):
+    for key in keys:
+        ok(api("POST", "/ledger/transactions", {"type": "buy", "date": "2026-12-01", "lines": [
+            {"item": dump(thing(key)), "quantity": 1, "amount": "1.00"}]}), 201)
+
+
+def _write(world, *lines):
+    with open(world.path, "wb") as handle:
+        handle.write(b"".join(line + b"\n" for line in lines))
+
+
+def test_missing_entries_are_shown_brought_back_or_accepted_over_http(api, world):  # noqa: F811
+    _buy_over_http(api, *"abc")
+    with open(world.path, "rb") as handle:
+        first = handle.read().splitlines()[0]
+    _write(world, first)
+    status = ok(api("GET", "/ledger/status", scope="read"))
+    assert (status["state"], status["entries"], [m["seq"] for m in status["missing"]]) == ("missing_entries", 1, [2, 3])
+    shown = ok(api("GET", "/ledger/repair", scope="admin", include_later=True))
+    saved = ok(api("POST", "/ledger/repair", {"token": shown["token"], "include_later": True}, scope="admin"))
+    assert (saved["state"], saved["entries"]) == ("ok", 3)
+    _write(world, first)
+    status = ok(api("GET", "/ledger/status", scope="read"))
+    assert api("POST", "/ledger/missing/accept", {"token": "another"}, scope="admin").status_code == 409
+    assert ok(api("POST", "/ledger/missing/accept", {"token": status["missing_token"]}, scope="admin"))["state"] == "ok"
+
+
+def test_a_place_with_several_candidates_is_decided_by_the_owner_over_http(api, world):  # noqa: F811
+    _buy_over_http(api, *"abc")
+    with open(world.path, "rb") as handle:
+        lines = handle.read().splitlines()
+    _write(world, *lines[:2])
+    _buy_over_http(api, "x")
+    _write(world, *lines[:2], b"unreadable")
+    shown = ok(api("GET", "/ledger/repair", scope="admin"))
+    [row] = shown["changed"]
+    assert (row["status"], shown["needs_acceptance"], len(row["candidates"])) == ("lost", True, 2)
+    choose = f"3:{row['candidates'][1]['operation_id']}"
+    chosen = ok(api("GET", "/ledger/repair", scope="admin", choose=choose))
+    assert [c["status"] for c in chosen["changed"]] == ["unproven"]
+    ok(api("POST", "/ledger/repair", {"token": chosen["token"], "choose": [choose], "accept_lost": True}, scope="admin"))
+    assert len(ok(api("GET", "/ledger/transactions", scope="read"))["transactions"]) == 3
+    assert api("GET", "/ledger/repair", scope="admin", choose="nonsense").status_code == 422
 
 
 def test_a_repeated_request_gets_its_first_answer_even_if_the_entry_is_gone(api):

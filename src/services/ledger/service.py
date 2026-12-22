@@ -26,7 +26,7 @@ from src.services.ledger.book import Book, LedgerError, Lot, build_book
 from src.services.ledger.journal import Fault, Journal, JournalFault, Key, Operation
 from src.services.ledger.model import ADJUST_OUT, Extra, ItemRef, Line, Pull, Source, Transaction
 from src.services.ledger.money import BASE_CURRENCY, MoneyError, parse_amount, parse_rate
-from src.services.ledger.repair import history_details
+from src.services.ledger.repair import RepairLine, RepairRefused, accept_missing, history_details, missing_entries, missing_token
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +193,7 @@ class LedgerService:
         self._models: Dict[Key, Tuple[Raw, BaseModel]] = {}
         self._kinds: Dict[str, Tuple[int, Dict[str, Any]]] = {}
         self._book: Optional[Tuple[int, Book]] = None
+        self._missing: Optional[List[RepairLine]] = None  # None: this file was not compared with the history yet
 
     # ------------------------------------------------------------------ state
     @property
@@ -233,6 +234,30 @@ class LedgerService:
             finally:
                 allow_incomplete.reset(token)
             return self.journal.fault
+
+    def missing(self) -> List[RepairLine]:
+        """Entries that were saved once (the history proves it) but are not in the file: it was cut off,
+        or an older copy was put back. They stay listed until they are brought back (``repair.py``) or
+        the owner agrees to be without them. Compared once per file: at the first question or write."""
+        with self.journal.lock:
+            if self.fault() is not None:
+                return []  # the repair names them together with the damage
+            if self._missing is None:
+                self._missing = missing_entries(self.journal.operations)
+                if self._missing:
+                    logger.error("Ledger: %d saved entries are missing from the file, first: %s (%s)",
+                                 len(self._missing), self._missing[0].summary, self._missing[0].at)
+            return list(self._missing)
+
+    def accept_missing(self, token: str) -> None:
+        """The owner wants to be without the entries of :meth:`missing`; ``token`` says which they saw."""
+        with self.journal.exclusive():
+            self._missing = None
+            rows = self.missing()
+            if not rows or missing_token(rows) != token:
+                raise RepairRefused("the list of missing entries changed; look at it again")
+            accept_missing(rows)
+            self._missing = None
 
     def _tell(self, op: Operation) -> None:
         for listener in list(self._listeners):
@@ -293,6 +318,8 @@ class LedgerService:
         """Apply one operation completely or not at all."""
         with self.journal.exclusive():
             self._refresh(writing=True)
+            if self._missing is None:
+                self.missing()
             mark = fingerprint([name, payload]) if request_id else None
             earlier = self.journal.by_request.get(request_id) if request_id else None
             if earlier is not None and earlier.id not in self.journal.undone:

@@ -9,7 +9,7 @@ from fastapi import Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.api.common import ADMIN
-from src.api.ledger_common import IdempotencyKey, answer, call, change_fields, ledger_router
+from src.api.ledger_common import IdempotencyKey, _error, answer, call, change_fields, ledger_router
 from src.api.ledger_views import (
     BalanceOut, LedgerStatus, LotList, LotOut, OperationList, OperationOut, RemovedOut, RepairLineOut, RepairOut,
     TransactionChange, TransactionList, TransactionOut, UndoOut, eur,
@@ -98,29 +98,57 @@ async def ledger_status() -> LedgerStatus:
     fault = await call(ledger.ledger_service.fault)
     readable = len(ledger.ledger_service.journal.operations)
     if fault is None:
-        return LedgerStatus(state="ok", entries=readable)
+        missing = await call(ledger.ledger_service.missing)
+        if not missing:
+            return LedgerStatus(state="ok", entries=readable)
+        return LedgerStatus(state="missing_entries", entries=readable, missing=[RepairLineOut.of(m) for m in missing],
+                            reason=f"{len(missing)} saved entries are not in the file", missing_token=repair.missing_token(missing))
     return LedgerStatus(state=fault.kind, line=fault.line, reason=fault.reason, entries=readable)
+
+
+class AcceptMissingInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: str = Field(description="`missing_token` of the status the owner looked at")
+
+
+@router.post("/ledger/missing/accept", response_model=LedgerStatus, dependencies=ADMIN)
+async def accept_missing(data: AcceptMissingInput) -> LedgerStatus:
+    """The owner wants to be without the missing entries, for example after restoring a backup on purpose."""
+    await call(ledger.ledger_service.accept_missing, data.token)
+    return await ledger_status()
 
 
 def _repair_out(found: repair.Proposal) -> RepairOut:
     def rows(lines: List[repair.RepairLine]) -> List[RepairLineOut]:
-        return [RepairLineOut(**vars(line)) for line in lines]
+        return [RepairLineOut.of(line) for line in lines]
 
     return RepairOut(state=found.state, mode=found.mode, line=found.line, reason=found.reason, token=found.token,
                      can_save=found.can_save, needs_acceptance=bool(found.lost), entries_kept=found.kept,
-                     changed=rows(found.changed), missing_at_the_end=rows(found.later), problems=found.problems,
+                     changed=rows(found.changed), missing=rows(found.later), problems=found.problems,
                      balance={name: eur(value) for name, value in found.balance.items()})
 
 
 @router.get("/ledger/repair", response_model=RepairOut, dependencies=ADMIN)
-async def propose_repair(mode: repair.Mode = "restore", include_later: bool = False) -> RepairOut:
+async def propose_repair(mode: repair.Mode = "restore", include_later: bool = False,
+                         choose: List[str] = Query([], description="The owner's pick for a row with candidates: "
+                                                   "`<seq>:<operation_id>`")) -> RepairOut:
     """What a repair would bring back from the history. Changes nothing.
 
     ``mode=cut`` keeps only the entries before the damaged line. ``include_later`` adds entries that
-    the history knows after the end of the file (after restoring a backup they are meant to be gone).
+    the history knows but the file does not have (after restoring a backup they are meant to be gone).
     """
     path = ledger.ledger_service.path
-    return _repair_out(await call(repair.propose, path, mode, include_later=include_later))
+    return _repair_out(await call(repair.propose, path, mode, include_later=include_later, choose=_picks(choose)))
+
+
+def _picks(given: List[str]) -> Dict[int, str]:
+    picks = {}
+    for one in given:
+        number, _, operation = one.partition(":")
+        if not number.isdigit() or not operation:
+            raise _error(422, "invalid", "choose must look like 3:op-0123456789ab")
+        picks[int(number)] = operation
+    return picks
 
 
 class RepairInput(BaseModel):
@@ -128,6 +156,7 @@ class RepairInput(BaseModel):
     token: str = Field(description="From the proposal the owner looked at; exactly that is saved")
     mode: repair.Mode = "restore"
     include_later: bool = False
+    choose: List[str] = Field(default_factory=list, max_length=1000, description="As in the proposal")
     accept_lost: bool = Field(False, description="Entries that are lost, removed or cannot be proven are accepted")
 
 
@@ -135,7 +164,7 @@ class RepairInput(BaseModel):
 async def save_repair(data: RepairInput) -> LedgerStatus:
     """Save the proposal. The damaged file is kept next to the ledger."""
     await call(repair.save, ledger.ledger_service.journal, data.token, data.mode, accept_lost=data.accept_lost,
-               include_later=data.include_later)
+               include_later=data.include_later, choose=_picks(data.choose))
     return await ledger_status()
 
 

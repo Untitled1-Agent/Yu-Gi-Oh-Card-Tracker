@@ -636,10 +636,112 @@ def test_a_promo_does_not_carry_everything_when_the_pack_size_is_unknown(world):
     world.stock(product_id, total="20.00")
     opening = world.start(product_id, allow_unknown=True)
     world.assign(card(1, "TPR"))
-    assert world.view(opening).result.recorded_cost == 500  # each pack counts at least like one card
+    result = world.view(opening).result  # nothing says what a pack is worth: no share is made up
+    assert (result.recorded_cost, result.unopened_cost, result.not_shared, result.split_rule) == (None, None, 2000, "unknown")
     world.assign(*[card(n) for n in range(2, 7)])  # the fullest pack has 5 cards: 1 to 15
     result = world.view(opening).result
-    assert (result.fixed_cost, result.unopened_cost) == (125, 1250)
+    assert (result.fixed_cost, result.unopened_cost, result.split_rule) == (125, 1250, "fullest_pack")
+
+
+def unknown_tin(world):
+    product_id = world.product(name="Test Tin", type="tin", packs=3, cards=None,
+                               fixed_cards=[FixedCard(item=card(1, "TPR").item())])
+    world.stock(product_id, total="20.00")
+    opening = world.start(product_id, allow_unknown=True)
+    world.assign(card(1, "TPR"))
+    return product_id, opening
+
+
+def test_finishing_asks_for_the_cards_per_pack_instead_of_making_them_up(world):
+    # A tin for 20.00: a promo and 3 packs. With 9 cards per pack the promo is 1 of 28 cards: 0.71.
+    _, opening = unknown_tin(world)
+    view = world.view(opening)
+    assert view.result.provisional and list(view.costs.values()) == [None]
+    with pytest.raises(MissingValues) as caught:
+        world.openings.finish(opening, FinishOpening(packs_left="not_scanned"))
+    assert caught.value.fields == ["cards_per_pack"] and not world.view(opening).transaction.open.finished
+    # Nobody knows: the total stays right, the split is named as unknown, and nothing gets an invented cost.
+    done = world.openings.finish(opening, FinishOpening(packs_left="not_scanned", accept_unknown_split=True))
+    view = world.view(opening)
+    assert "cards per pack are unknown" in done.warnings[0] and view.result.split_rule == "unknown"
+    assert (view.result.cost, view.result.not_shared, view.result.recorded_cost, view.result.fixed_cost) == (2000, 2000, None, None)
+    assert list(view.costs.values()) == [None]
+    book = world.ledger.book()
+    assert "cards per pack" in book.lots[view.pulls[0].id].unknown_reason
+    assert (book.balance()["acquired"], book.balance()["not_shared"], book.balance()["difference"]) == (2000, 2000, 0)
+    # The number arrives later, or with the finishing.
+    world.openings.change(opening, OpeningChange(cards_per_pack=9))
+    result = world.view(opening).result
+    assert (result.fixed_cost, result.unopened_cost, result.not_shared, result.split_rule) == (71, 1929, 0, "cards")
+    world.openings.change(opening, OpeningChange(cards_per_pack=None))
+    world.openings.reopen(opening)
+    world.openings.finish(opening, FinishOpening(packs_left="not_scanned", cards_per_pack=9))
+    assert world.view(opening).result.fixed_cost == 71
+
+
+def test_the_cards_per_pack_come_from_the_product_if_they_are_known_there_by_now(world):
+    product_id, opening = unknown_tin(world)
+    known = world.products.get(product_id)
+    world.ledger.run("test", lambda d: d.put("product", product_id, known.model_copy(update={"cards_per_pack": 9})) or {})
+    done = world.openings.finish(opening, FinishOpening(packs_left="not_scanned"))
+    assert not done.warnings and world.view(opening).result.fixed_cost == 71
+
+
+def test_packs_that_were_all_taken_out_do_not_get_an_invented_cost_either(world):
+    _, opening = unknown_tin(world)
+    world.openings.take_packs(opening, 3)
+    view = world.view(opening)
+    assert (view.result.taken_cost, view.result.not_shared, set(view.costs.values())) == (None, 2000, {None})
+    with pytest.raises(MissingValues):
+        world.openings.finish(opening)
+
+
+def test_a_finished_opening_without_its_promo_is_shared_by_cards_not_by_value(world):
+    # One of two promos was never recorded, so the value of the promos is not known: 20.00 by cards, 2 to 27 = 1.38.
+    pack = world.product(name="Test Pack", type="booster_pack", packs=1, cards=9)
+    world.prices.cents = {pack: 400}
+    opening = tin(world, fixed_cards=[FixedCard(item=card(1, "TPR").item()), FixedCard(item=card(2, "TPR").item())])
+    world.assign(card(1, "TPR"))
+    assert (world.view(opening).result.fixed_cost, world.view(opening).result.split_rule) == (138, "cards")
+    world.openings.finish(opening, accept_unrecorded=True)
+    result = world.view(opening).result
+    assert (result.fixed_cost, result.unopened_cost, result.unrecorded_cost, result.split_rule) == (138, 1862, 69, "cards")
+
+
+def test_the_cost_of_a_pack_taken_out_is_provisional_while_a_promo_can_still_move_it(world):
+    # 20.00 for a promo and 3 packs. A pack is taken out and sold for 5.00 before the promo is recorded.
+    pack = world.product(name="Test Pack", type="booster_pack", packs=1, cards=9)
+    world.prices.cents = {pack: 400}
+    opening = tin(world)
+    [taken] = world.openings.take_packs(opening, 1).result["pull_ids"]
+    world.ledger.record(tx("sell", {"item": world.view(opening).pulls[0].item, "quantity": 1, "amount": "5.00",
+                                    "sources": [{"lot": taken, "quantity": 1}]}, date="2026-12-06"))
+
+    def sold():
+        book = world.ledger.book()
+        return book.lots[taken].provisional, book.movements[0].provisional, book.movements[0].result
+
+    assert sold() == (True, True, 500 - 643)
+    world.assign(card(1, "TPR"))
+    assert sold() == (True, True, 500 - 250)
+    world.openings.finish(opening, accept_unrecorded=True)
+    assert sold() == (False, False, 250)
+
+
+def test_an_extra_promo_looks_up_what_a_loose_pack_is_worth(world):
+    # A box for 100.00, 24 packs, no fixed contents. An extra promo of 50.00 turns up; a pack is worth 4.00.
+    pack = world.product(name="Test Pack", type="booster_pack", packs=1, cards=9)
+    world.prices.cents = {pack: 400, "1001": 5000}
+    box = world.product(packs=24, cards=9)
+    world.stock(box, quantity=2, total="200.00")
+    opening, other = world.start(box), world.start(box)
+    assert world.view(opening).transaction.open.unit_valuation is None
+    world.assign(card(1), opening_id=opening, pack=0)
+    result = world.view(opening).result
+    assert (result.fixed_cost, result.split_rule) == (3425, "value")  # 50 / (50 + 96)
+    world.assign(card(1), opening_id=other, pack=1)
+    world.openings.move([world.view(other).pulls[0].id], other, pack=0)
+    assert world.view(other).result.fixed_cost == 3425
 
 
 def test_unknown_missing_cards_are_never_counted_as_none(world):

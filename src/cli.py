@@ -16,6 +16,7 @@ Stop the server before ``backup restore --yes``; start it again afterwards.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import sys
@@ -156,17 +157,27 @@ def _cmd_ledger(_service, args: argparse.Namespace) -> int:
     path = os.path.join(args.data_dir, "ledger", "journal.jsonl")
     mode = "cut" if args.cut else "restore"
     try:
-        found = repair.propose(path, mode, include_later=args.include_later)
-        shown = {k: v for k, v in vars(found).items() if k != "data"}
-        shown["changed"], shown["later"] = [vars(c) for c in found.changed], [vars(c) for c in found.later]
+        choose = {int(number): operation for number, _, operation in (one.partition(":") for one in args.choose)}
+        found = repair.propose(path, mode, include_later=args.include_later, choose=choose)
+        shown = {k: v for k, v in dataclasses.asdict(found).items() if k not in ("data", "learn")}
         _print_json(shown)
+        if args.accept_missing:
+            if found.state != "ok" or not found.later:
+                print("Nothing to accept: no entry is missing, or the file needs a repair first.", file=sys.stderr)
+                return 1
+            if not args.yes:
+                print("Nothing changed. Add --yes to go on without the entries listed as later.", file=sys.stderr)
+                return 0
+            repair.accept_missing(found.later)
+            return 0
         if args.action == "check" or found.state != "damaged":
-            return 0 if found.state == "ok" else 1
+            return 0 if found.state == "ok" and not found.later else 1
         if not args.yes:
             print("Nothing changed. Stop the server and add --yes to save this result.", file=sys.stderr)
             return 0
-        kept = repair.save(Journal(path), found.token, mode, accept_lost=args.accept_lost, include_later=args.include_later)
-    except (JournalError, repair.RepairRefused) as error:
+        kept = repair.save(Journal(path), found.token, mode, accept_lost=args.accept_lost,
+                           include_later=args.include_later, choose=choose)
+    except (JournalError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     print(f"Repaired. The damaged file was kept as {kept}", file=sys.stderr)
@@ -225,11 +236,15 @@ def build_parser() -> argparse.ArgumentParser:
     fix = ledger_actions.add_parser("repair", help="Show (default) or save what the history can bring back")
     fix.add_argument("--yes", action="store_true", help="Save the result shown (stop the server first)")
     fix.add_argument("--accept-lost", action="store_true", help="Accept entries that are lost or cannot be proven")
+    fix.add_argument("--accept-missing", action="store_true",
+                     help="Go on without entries the history knows but the file does not have")
     for one in (check, fix):
+        one.add_argument("--choose", action="append", default=[], metavar="NUMBER:OPERATION",
+                         help="Take this candidate of the history for an entry the file does not decide")
         one.add_argument("--cut", action="store_true", help="Keep only the entries before the damaged line")
         one.add_argument("--include-later", action="store_true",
-                         help="Also add entries the history knows after the end of the file")
-        one.set_defaults(handler=_cmd_ledger, yes=False, accept_lost=False)
+                         help="Also add entries the history knows but the file does not have")
+        one.set_defaults(handler=_cmd_ledger, yes=False, accept_lost=False, accept_missing=False)
 
     for sub in (export, verify, restore, legacy, check, fix):
         sub.add_argument("--data-dir", default="data", help=argparse.SUPPRESS)

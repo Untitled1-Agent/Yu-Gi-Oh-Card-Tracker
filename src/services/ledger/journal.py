@@ -28,7 +28,7 @@ import os
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from src.core.file_locks import lock_for
 from src.services.ledger.process_lock import LockTimeout, process_lock
@@ -40,6 +40,7 @@ Key = Tuple[str, str]  # (kind of record, id)
 _SUM = re.compile(rb',"sum":"([0-9a-f]{32})"\}$')
 _FIELDS = frozenset({"v", "op", "seq", "at", "name", "summary", "actor", "request_id", "fingerprint", "undoes", "result",
                      "changes", "sum"})
+_VERSION = re.compile(rb'^\{"v":\d+')
 
 
 class JournalError(RuntimeError):
@@ -123,22 +124,62 @@ def read_line(raw: bytes, previous: Optional[str]) -> Operation:
     if previous is not None:
         body = _SUM.sub(b"}", raw)
         if claimed is None or claimed != chain(previous, body):
-            version = data.get("v")
-            if isinstance(version, int) and not isinstance(version, bool) and version > SCHEMA_VERSION:
-                raise _LineProblem(f"format {version}", "newer")
             raise _LineProblem("its checksum does not fit: this line was changed, or a line before it is missing")
     if data.get("v") != SCHEMA_VERSION:
         raise _LineProblem(f"format {data.get('v')}", "newer")
     if set(data) - _FIELDS:
         raise _LineProblem("unknown details " + ", ".join(sorted(set(data) - _FIELDS)), "newer")
     try:
+        if type(data["seq"]) is not int or not all(isinstance(data[k], str) for k in ("op", "at", "name")):
+            raise _LineProblem("its number, id, time or name is not readable")
         return Operation(
-            id=data["op"], seq=data["seq"], at=data["at"], name=data["name"], summary=data.get("summary", ""),
+            id=data["op"], seq=data["seq"], at=data["at"], name=data["name"], summary=str(data.get("summary") or ""),
             changes={(c["kind"], c["id"]): c["value"] for c in data["changes"]}, result=data.get("result") or {},
             request_id=data.get("request_id"), fingerprint=data.get("fingerprint"), undoes=data.get("undoes"),
             actor=data.get("actor", ""), sum=claimed or "")
     except (KeyError, TypeError, AttributeError) as exc:
         raise _LineProblem(f"{exc} is missing") from None
+
+
+def newer_line(lines: Sequence[bytes], previous: Optional[str]) -> Optional[int]:
+    """Index of the first line that a newer version of the app really wrote; ``None``: there is none.
+
+    A single changed byte can look the same (``"v":3``, ``"bctor"``). So the checksum has to fit.
+    A line whose checksum does not fit is damaged, unless it and every later line name a newer
+    format (which may count its checksums in another way).
+    """
+    formats = [_format(raw) for raw in lines]
+    newer_to_the_end = [False] * len(lines)
+    so_far = True
+    for index in range(len(lines) - 1, -1, -1):
+        if formats[index] is not None:  # an unreadable line says nothing about its version
+            so_far = so_far and formats[index] > SCHEMA_VERSION
+            newer_to_the_end[index] = so_far
+    for index, raw in enumerate(lines):
+        if formats[index] is not None:
+            before = previous if index == 0 else claimed_sum(lines[index - 1])
+            try:
+                read_line(raw, None)
+            except _LineProblem as exc:
+                if exc.kind == "newer":
+                    if _fits(raw, before):
+                        return index
+                    if newer_to_the_end[index] and not _fits(_VERSION.sub(b'{"v":%d' % SCHEMA_VERSION, raw), before):
+                        return index
+    return None
+
+
+def _fits(raw: bytes, previous: Optional[str]) -> bool:
+    claimed = claimed_sum(raw)
+    return claimed is not None and previous is not None and claimed == chain(previous, _SUM.sub(b"}", raw))
+
+
+def _format(raw: bytes) -> Optional[int]:
+    try:
+        version = json.loads(raw)["v"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return version if type(version) is int else None
 
 
 class Journal:
@@ -231,13 +272,23 @@ class Journal:
                     if not complete and not _is_json(raw):
                         logger.warning("Ledger journal: ignoring an unfinished last line (%d bytes)", len(raw))
                     else:
-                        self.fault = Fault(len(self.operations) + 1, exc.kind, str(exc))
+                        self.fault = self._fault_at([r for r in data[offset:].split(b"\n") if r.strip()], exc)
                         logger.error("Ledger journal: %s", JournalFault(self.fault))
                     break
                 self._apply(op)
                 self._last_line = raw + (b"\n" if complete else b"")
             offset = min(end, len(data))
         self._good_size = start + offset
+
+    def _fault_at(self, lines: List[bytes], problem: _LineProblem) -> Fault:
+        line = len(self.operations) + 1
+        if newer_line(lines, self.operations[-1].sum if self.operations else "") != 0:
+            return Fault(line, "damaged", str(problem))
+        try:
+            read_line(lines[0], None)
+        except _LineProblem as exc:  # names the format, not the checksum
+            problem = exc
+        return Fault(line, "newer", str(problem))
 
     def _apply(self, op: Operation) -> None:
         for key, value in op.changes.items():

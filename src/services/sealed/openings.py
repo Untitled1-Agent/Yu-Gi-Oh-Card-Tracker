@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date as date_type
-from typing import Any, Dict, List, Literal, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Literal, Optional, Set, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -131,6 +131,10 @@ class FinishOpening(_Input):
     missing_cards: Optional[int] = Field(None, ge=0, le=100000, description="How many cards of recorded packs were not "
                                          "recorded; asked for when the pack size is not known")
     accept_missing_cards: bool = Field(False, description="Finish although cards of recorded packs are missing")
+    cards_per_pack: Optional[int] = Field(None, ge=1, le=1000, description="Asked for when nothing else says how to share "
+                                          "the cost between the promos and the packs")
+    accept_unknown_split: bool = Field(False, description="Finish without it: only the total stays known, the cost of "
+                                       "each card and pack is unknown until `cards_per_pack` is entered")
     date: Optional[str] = None
 
     @field_validator("date")
@@ -223,12 +227,30 @@ class OpeningService:
     def _price_pack(self, draft: Draft, tx: Transaction) -> None:
         """What a loose pack was worth on opening day: needed to share the cost between packs and promos."""
         info = tx.open
-        if info.units_total == 0 or info.fixed_total == 0 or (info.unit_valuation and (
+        promos = info.fixed_total != 0 or any(p.opening_id == tx.id and p.unit == 0 and not p.whole_unit
+                                              for p in draft.pulls().values())
+        if info.units_total == 0 or not promos or (info.unit_valuation and (
                 info.unit_valuation.amount is not None or info.unit_valuation.set_by == "owner")):
             return
         fitting = self._known_packs(draft, tx)
         if len(fitting) == 1:
             info.unit_valuation = prices.price_adapter.quote(fitting[0].item(info.plan.get("language")), tx.date)
+
+    def _promo_added(self, draft: Draft, opening_ids: Iterable[str]) -> None:
+        """An extra promo in a product without fixed contents: from now on the price of its packs matters."""
+        for opening_id in sorted(set(opening_ids)):
+            tx = self._opening(draft, opening_id)
+            before = tx.open.unit_valuation
+            self._price_pack(draft, tx)
+            if tx.open.unit_valuation != before:
+                draft.put_transaction(tx)
+
+    @staticmethod
+    def _size_from_product(draft: Draft, tx: Transaction) -> None:
+        """The cards per pack may have been entered at the product after this copy was opened."""
+        product = draft.all("product", SealedProduct).get(tx.open.plan.get("product_id") or "")
+        if tx.open.unit_size is None and product is not None:
+            tx.open.unit_size = product.cards_per_pack
 
     @staticmethod
     def _add(state: OpeningState, pull: Pull) -> None:
@@ -388,6 +410,7 @@ class OpeningService:
             known = {p.source_ref: p for p in pulls.values() if p.source_ref}
             released = self._released(pulls)
             rows: List[Dict[str, Any]] = []
+            with_promo: Set[str] = set()
             for given in assignments:
                 row: Dict[str, Any] = {"source_ref": given.source_ref, "warnings": []}
                 rows.append(row)
@@ -443,6 +466,9 @@ class OpeningService:
                 if pull.source_ref:
                     known[pull.source_ref] = pull
                 row.update(status="assigned", pull_id=pull.id)
+                if unit == 0:
+                    with_promo.add(state.id)
+            self._promo_added(draft, with_promo)
             return {"rows": rows}
 
         def summary(result: Dict[str, Any]) -> str:
@@ -571,6 +597,7 @@ class OpeningService:
                 pull.assigned_by, pull.reasons = "owner", ["Moved here by you.", reason]
                 draft.put("pull", pull.id, pull)
                 self._add(state, pull)
+            self._promo_added(draft, [tx.id])
             return {"id": tx.id, "pull_ids": sorted(moving)}
 
         return self.ledger.run("move cards", change, summary=lambda r: f"Moved {_count(len(r['pull_ids']), 'card')} to another opened product or pack",
@@ -887,9 +914,10 @@ class OpeningService:
             tx = self._opening(draft, opening_id)
             if tx.open.finished and not resettle:
                 raise ConflictError("this opening is finished; settling it again has to be asked for")
-            before = tx.open.unit_valuation
+            before = tx.open.model_copy(deep=True)
+            self._size_from_product(draft, tx)
             found = self._fill_prices(draft, tx)
-            if tx.open.unit_valuation != before:
+            if tx.open != before:
                 draft.put_transaction(tx)
             return {"id": tx.id, "pull_ids": found}
 
@@ -901,7 +929,8 @@ class OpeningService:
         """After new prices came in: replace estimates in every running opening. Returns how many cards."""
         waiting = {p.opening_id for p in self.ledger.records("pull", Pull).values() if _no_price(p)}
         running = [tx.id for tx in self.ledger.records("tx", Transaction).values()
-                   if tx.id in waiting and not tx.open.finished]
+                   if tx.type == "open" and not tx.open.finished and (tx.id in waiting or (
+                       tx.open.unit_valuation is not None and tx.open.unit_valuation.amount is None))]
         return sum(len(self.update_prices(opening_id).result["pull_ids"]) for opening_id in running)
 
     def _fill_prices(self, draft: Draft, tx: Transaction) -> List[str]:
@@ -925,13 +954,16 @@ class OpeningService:
         recorded their cards; they keep their share of the cost, visibly.
         """
         given = data or FinishOpening(packs_left="not_scanned" if accept_unrecorded else None,
-                                      accept_missing_cards=accept_unrecorded, date=date)
+                                      accept_missing_cards=accept_unrecorded, accept_unknown_split=accept_unrecorded, date=date)
         day = given.date or date_type.today().isoformat()
 
         def change(draft: Draft) -> Dict[str, Any]:
             tx = self._opening(draft, opening_id)
             if tx.open.finished:
                 raise ConflictError("this opening is already finished")
+            if given.cards_per_pack is not None:
+                tx.open.unit_size = given.cards_per_pack
+            self._size_from_product(draft, tx)
             progress = opening_progress(tx.open, [p for p in draft.pulls().values() if p.opening_id == tx.id])
             if day < tx.date:
                 raise ConflictError(f"the opening began on {tx.date}, it cannot be finished on {day}")
@@ -956,6 +988,12 @@ class OpeningService:
             self._fill_prices(draft, tx)
             tx.open.finished, tx.open.finished_on = True, day
             draft.put_transaction(tx)
+            if draft.book().openings[tx.id].split_rule == "unknown":
+                if not given.accept_unknown_split:
+                    raise MissingValues(["cards_per_pack"])
+                draft.warnings.append("The cards per pack are unknown, so the cost cannot be shared between the promos and the "
+                                      "packs. The total is right; the cost of each card and pack is shown as unknown. Enter the "
+                                      "cards per pack to correct that.")
             return result
 
         return self.ledger.run("finish opening", change, summary="Finished an opening", request_id=request_id,

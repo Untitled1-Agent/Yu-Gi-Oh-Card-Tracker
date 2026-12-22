@@ -8,11 +8,12 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from src.services.ledger.book import Lot, UnitProgress
+from src.services.ledger.book import SPLIT_RULES, Lot, UnitProgress
 from src.services.ledger.model import ItemRef, Pull, Transaction, Valuation
 from src.services.ledger.money import BASE_CURRENCY, format_amount, portion
+from src.services.ledger.repair import RepairLine
 from src.services.sealed.events import OpeningEvent
 from src.services.sealed.matching import Suggestion
 from src.services.sealed.openings import AssignResult, OpeningView
@@ -180,7 +181,9 @@ class BalanceOut(BaseModel):
 
     currency: str = BASE_CURRENCY
     acquired: str
-    not_spread: str  # shipping, fees and discounts of orders in which a price is missing
+    not_spread: str  # shipping and fees (less discounts) of orders in which a price is missing
+    discounts_waiting: str  # "-4.00": the same where the discounts are larger. Not part of `acquired` yet
+    not_shared: str  # opened products whose cost cannot be shared: the cards per pack are unknown
     refunded: str
     in_stock: str
     on_the_way: str  # ordered copies not confirmed as received
@@ -194,18 +197,35 @@ class BalanceOut(BaseModel):
 
 
 class LedgerStatus(BaseModel):
-    state: Literal["ok", "damaged", "newer"]
+    """``missing_entries``: nothing is damaged, but entries that were saved once are not in the file. Bring
+    them back with the repair (``include_later``), or accept it: ``POST /ledger/missing/accept``."""
+
+    state: Literal["ok", "missing_entries", "damaged", "newer"]
     entries: int  # that can be read
     line: Optional[int] = None
     reason: str = ""
+    missing: List["RepairLineOut"] = []
+    missing_token: Optional[str] = None  # names exactly this list
+
+
+class CandidateEntryOut(BaseModel):
+    operation_id: str
+    summary: str
+    at: str
 
 
 class RepairLineOut(BaseModel):
     seq: int
-    status: Literal["restored", "lost", "unproven", "removed"]
+    status: Literal["restored", "lost", "unproven", "removed", "missing"]
     summary: str
     at: str
     note: str
+    operation_id: str
+    candidates: List[CandidateEntryOut]  # entries of the history that could belong here; `choose` one, or accept the row
+
+    @classmethod
+    def of(cls, line: RepairLine) -> "RepairLineOut":
+        return cls(**{**vars(line), "candidates": [vars(c) for c in line.candidates]})
 
 
 class RepairOut(BaseModel):
@@ -218,7 +238,7 @@ class RepairOut(BaseModel):
     needs_acceptance: bool  # something is lost, removed or cannot be proven
     entries_kept: int
     changed: List[RepairLineOut]
-    missing_at_the_end: List[RepairLineOut]
+    missing: List[RepairLineOut]  # saved once, but not in this file; ``include_later`` adds them
     problems: List[str]  # why the result would not add up; then only ``mode=cut`` helps
     balance: Dict[str, str]  # the balance after the repair
 
@@ -306,6 +326,9 @@ class PackOut(BaseModel):
         return cls(pack=unit.unit, recorded=unit.count, size=unit.size, missing=unit.missing, status=status)
 
 
+SplitRule = Literal["none", "value", "cards", "fullest_pack", "unknown"]
+
+
 class PacksOut(BaseModel):
     total: Optional[int]  # without the packs taken out
     taken_out: int  # unopened packs that are now loose packs in stock (or sold)
@@ -324,7 +347,8 @@ class CardCountOut(BaseModel):
 
 
 class OpeningCostOut(BaseModel):
-    """``total`` = ``recorded_cards`` + ``unopened_packs`` + ``not_recorded_cards`` + ``taken_packs``."""
+    """``total`` = ``recorded_cards`` + ``unopened_packs`` + ``not_recorded_cards`` + ``taken_packs``, or
+    ``not_shared`` while ``split_rule`` is ``unknown`` (then the others are null)."""
 
     currency: str = BASE_CURRENCY
     total: Optional[str]
@@ -334,6 +358,9 @@ class OpeningCostOut(BaseModel):
     unopened_packs: Optional[str]
     not_recorded_cards: Optional[str]
     taken_packs: Optional[str]
+    not_shared: Optional[str]  # "0.00" as soon as the cost can be shared; else ask for `cards_per_pack`
+    split_rule: SplitRule = Field(description="What shared the cost between the fixed contents and the packs. " + "; ".join(
+        f"{name}: {meaning}" for name, meaning in SPLIT_RULES.items()))
     provisional: bool
     method: Literal["value", "equal"]
     shared_by: Literal["value", "equal"]  # "equal" also when no card has a price
@@ -359,8 +386,9 @@ class OpeningResultOut(BaseModel):
         opened = to_cover = None
         if result.cost is not None:
             whole = result.cost - (result.taken_cost or 0)
-            to_cover = max(0, whole - pulled)
             total = progress.units_total
+        if result.cost is not None and result.split_rule != "unknown":
+            to_cover = max(0, whole - pulled)
             fixed = result.fixed_cost or 0
             opened = whole if not total else fixed + portion(whole - fixed, total, 0, progress.units_started)
         return cls(pulled_value=eur(pulled), opened_packs_cost=eur(opened), to_cover=eur(to_cover),
@@ -436,7 +464,8 @@ def opening_out(view: OpeningView, detail: bool = False) -> OpeningOut:
         cost=OpeningCostOut(total=eur(result.cost), recorded_cards=eur(result.recorded_cost),
                             fixed_contents=eur(result.fixed_cost), pack_value=PriceOut.of(info.unit_valuation),
                             unopened_packs=eur(result.unopened_cost), not_recorded_cards=eur(result.unrecorded_cost),
-                            taken_packs=eur(result.taken_cost), provisional=result.provisional, method=info.method,
+                            taken_packs=eur(result.taken_cost), not_shared=None if result.cost is None else eur(result.not_shared),
+                            split_rule=result.split_rule, provisional=result.provisional, method=info.method,
                             shared_by="value" if result.by_value else "equal", estimated_value=eur(result.estimate),
                             cards_without_price=result.unpriced_cards,
                             cards_with_low_confidence=result.low_confidence_cards),
