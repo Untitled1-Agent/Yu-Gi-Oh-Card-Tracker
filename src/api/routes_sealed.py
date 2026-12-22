@@ -5,11 +5,12 @@ from __future__ import annotations
 from datetime import date as date_type
 from typing import List, Optional
 
+from fastapi import Depends
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.api import common
 from src.api.common import make_router
-from src.api.ledger_common import IdempotencyKey, call, change_fields
+from src.api.ledger_common import IdempotencyKey, call, change_fields, incomplete_reads
 from src.api.ledger_views import (
     ChangeOut, FixedCardProposal, OpeningChangeOut, ProductChange, ProductList, ProductOut, RemovedOut, opening_out,
 )
@@ -19,6 +20,7 @@ from src.services.sealed.products import FixedCard, ProductInput
 from src.services.sealed.yugioh import CardInput, set_prefix
 
 router = make_router("sealed")
+router.dependencies.append(Depends(incomplete_reads))
 
 
 def _rows(product_id: Optional[str] = None, with_prices: bool = True) -> List[ProductOut]:

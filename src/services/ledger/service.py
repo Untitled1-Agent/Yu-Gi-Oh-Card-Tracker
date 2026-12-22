@@ -8,6 +8,7 @@ request again returns the first result and changes nothing.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -17,20 +18,23 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Type, TypeVar, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.core.actor_context import get_current_actor
 from src.core.audit import audit
 from src.services.ledger.book import Book, LedgerError, Lot, build_book
-from src.services.ledger.journal import Journal, Key, Operation
+from src.services.ledger.journal import Fault, Journal, JournalFault, Key, Operation
 from src.services.ledger.model import ADJUST_OUT, Extra, ItemRef, Line, Pull, Source, Transaction
 from src.services.ledger.money import BASE_CURRENCY, MoneyError, parse_amount, parse_rate
+from src.services.ledger.repair import history_details
 
 logger = logging.getLogger(__name__)
 
 LEDGER_PATH = os.path.join("data", "ledger", "journal.jsonl")
 MAX_INLINE_CHANGES = 20
 Amount = Union[str, int, float]
+# Set by a caller who wants what comes before a damaged line, and says so to whoever reads it.
+allow_incomplete: contextvars.ContextVar[bool] = contextvars.ContextVar("openyugi_ledger_incomplete", default=False)
 Raw = Dict[str, Any]
 M = TypeVar("M", bound=BaseModel)
 
@@ -94,6 +98,10 @@ class Outcome:
     @property
     def warnings(self) -> List[str]:
         return list(self.result.get("warnings") or [])
+
+
+def kind_name(key: Key) -> str:
+    return f"{key[0]} {key[1]}"
 
 
 def new_id(prefix: str) -> str:
@@ -194,13 +202,27 @@ class LedgerService:
         """Let ``guard(draft)`` refuse a write (undo included) by raising."""
         self._guards.append(guard)
 
-    def _refresh(self) -> None:
+    def _refresh(self, writing: bool = False) -> None:
         known = len(self.journal.operations)
         if self.journal.refresh():
             self._clear_cache()
         else:  # tell this process's screens what another process saved
             for op in self.journal.operations[known:]:
                 self._tell(op)
+        if self.journal.fault is not None and (writing or not allow_incomplete.get()):
+            raise JournalFault(self.journal.fault)
+
+    def fault(self) -> Optional[Fault]:
+        """Whether the journal can be read completely, and if not, where it stops."""
+        with self.journal.lock:
+            token = allow_incomplete.set(True)
+            try:
+                self.book()
+            except JournalFault as exc:  # details of a record this version does not know
+                return exc.fault
+            finally:
+                allow_incomplete.reset(token)
+            return self.journal.fault
 
     def _tell(self, op: Operation) -> None:
         for listener in list(self._listeners):
@@ -219,7 +241,14 @@ class LedgerService:
             if key[0] == kind:
                 known = self._models.get(key)
                 if known is None or known[0] is not raw:
-                    known = self._models[key] = (raw, model(**raw))
+                    try:
+                        known = self._models[key] = (raw, model(**raw))
+                    except ValidationError as exc:
+                        first = exc.errors()[0]
+                        line = max((o.seq for o in self.journal.operations if key in o.changes), default=0)
+                        kind = "newer" if first["type"] == "extra_forbidden" else "damaged"
+                        raise JournalFault(Fault(line, kind, f"{kind_name(key)}: {'.'.join(map(str, first['loc']))}: "
+                                                             f"{first['msg']}")) from None
                 out[key[1]] = known[1]  # type: ignore[assignment]
         self._kinds[kind] = (version, out)
         return out
@@ -244,7 +273,7 @@ class LedgerService:
             payload: Any = None, entity: str = "ledger", action: str = "update") -> Outcome:
         """Apply one operation completely or not at all."""
         with self.journal.exclusive():
-            self._refresh()
+            self._refresh(writing=True)
             mark = fingerprint([name, payload]) if request_id else None
             earlier = self.journal.by_request.get(request_id) if request_id else None
             if earlier is not None and earlier.id not in self.journal.undone:
@@ -280,14 +309,15 @@ class LedgerService:
     def _audit(op: Operation, entity: str, action: str) -> None:
         before = {f"{k}/{i}": op.before[(k, i)] for k, i in op.changes if op.before[(k, i)] is not None}
         after = {f"{k}/{i}": v for (k, i), v in op.changes.items() if v is not None}
-        full = None
+        full, details = None, history_details(op)  # enough to rebuild the journal line, see repair.py
         if len(op.changes) > MAX_INLINE_CHANGES:
-            full = {"before": before, "after": after}
+            full = {"before": before, "after": after, "operation": details}
+            details = {"seq": op.seq, "sum": op.sum}
             before = dict(list(before.items())[:MAX_INLINE_CHANGES])
             after = dict(list(after.items())[:MAX_INLINE_CHANGES])
         audit.record(entity, op.result.get("id") or op.id, action, before=before or None, after=after or None,
                      summary=op.summary or op.name, full_diff=full,
-                     metadata={"operation_id": op.id, "records_changed": len(op.changes),
+                     metadata={"operation_id": op.id, "records_changed": len(op.changes), "ledger": details,
                                **({"undoes": op.undoes} if op.undoes else {})})
 
     def undo(self, operation_id: Optional[str] = None, *, request_id: Optional[str] = None) -> Outcome:

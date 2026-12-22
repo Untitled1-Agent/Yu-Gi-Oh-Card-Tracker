@@ -86,22 +86,21 @@ def test_what_another_process_saved_is_seen_and_reported(world):
     assert [lot.item.key for lot in other.lots()] == ["a"]
 
 
-def test_only_new_lines_are_read_unless_the_file_is_another_one(world, monkeypatch):
-    first = world.ledger.record(tx("buy", line("a", 1, "1.00")))
+def test_only_new_lines_are_read_unless_the_file_is_another_one(world, tmp_path):
+    world.ledger.record(tx("buy", line("a", 1, "1.00")))
     before = world.ledger.journal.operations[0]
     other = LedgerService(world.path)
     other.record(tx("buy", line("b", 1, "1.00")))
     world.ledger.book()
     assert world.ledger.journal.operations[0] is before
-    # Same file name and longer, but with another past (a restored backup): read completely.
-    with open(world.path, encoding="utf-8") as handle:
-        rows = [json.loads(row) for row in handle]
-    rows[1]["changes"][0]["value"]["note"] = "restored " * 20
-    rows[1]["summary"] = "Another past"
-    with open(world.path, "w", encoding="utf-8") as handle:
-        handle.writelines(json.dumps(row) + "\n" for row in rows)
-    assert [op["summary"] for op in world.ledger.operations()][0] == "Another past"
-    assert world.ledger.get(first.result["id"]).lines[0].amount == 100
+    # Same file, longer, but with another past (a restored backup): read completely.
+    past = LedgerService(str(tmp_path / "past" / "journal.jsonl"))
+    for key in ("x", "y", "z"):
+        past.record(tx("buy", line(key, 1, "1.00")))
+    with open(past.path, "rb") as source, open(world.path, "r+b") as target:
+        target.write(source.read())
+        target.truncate()
+    assert [lot.item.key for lot in world.ledger.lots()] == ["x", "y", "z"]
 
 
 def test_a_busy_ledger_refuses_after_a_while_and_writes_nothing(world, monkeypatch):

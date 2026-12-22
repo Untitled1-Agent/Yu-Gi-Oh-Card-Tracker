@@ -186,6 +186,36 @@ class BalanceOut(BaseModel):
     unknown_cost_copies: int  # copies still owned whose cost is unknown
 
 
+class LedgerStatus(BaseModel):
+    state: Literal["ok", "damaged", "newer"]
+    entries: int  # that can be read
+    line: Optional[int] = None
+    reason: str = ""
+
+
+class RepairLineOut(BaseModel):
+    seq: int
+    status: Literal["restored", "lost", "unproven", "removed"]
+    summary: str
+    at: str
+    note: str
+
+
+class RepairOut(BaseModel):
+    state: Literal["ok", "damaged", "newer"]
+    mode: Literal["restore", "cut"]
+    line: Optional[int]
+    reason: str
+    token: str
+    can_save: bool
+    needs_acceptance: bool  # something is lost, removed or cannot be proven
+    entries_kept: int
+    changed: List[RepairLineOut]
+    missing_at_the_end: List[RepairLineOut]
+    problems: List[str]  # why the result would not add up; then only ``mode=cut`` helps
+    balance: Dict[str, str]  # the balance after the repair
+
+
 class OperationOut(BaseModel):
     id: str
     at: str

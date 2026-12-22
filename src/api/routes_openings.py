@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 from typing import AsyncIterator, Dict, List, Literal, Optional
 
-from fastapi import Header, Query, Request
+from fastapi import Depends, Header, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.api.common import make_router
-from src.api.ledger_common import IdempotencyKey, call, change_fields
+from src.api.ledger_common import IdempotencyKey, call, change_fields, incomplete_reads
 from src.api.ledger_views import (
     AssignOut, AssignResultOut, CardsChangeOut, OpeningChangeOut, OpeningDetail, OpeningEventOut, OpeningList,
     OpeningOut, RemovedOut, ScanTargetOut, SuggestionList, SuggestionOut, event_out, opening_out,
@@ -23,6 +23,7 @@ from src.services.sealed.openings import Assignment, FinishOpening, OpeningChang
 from src.services.sealed.yugioh import CardInput
 
 router = make_router("openings")
+router.dependencies.append(Depends(incomplete_reads))
 KEEP_ALIVE_SECONDS = 15.0
 
 

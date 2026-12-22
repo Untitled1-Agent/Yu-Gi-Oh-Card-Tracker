@@ -15,7 +15,7 @@ from src.services import auth_middleware
 from src.services.api_key_service import ApiKeyService, FailedAttemptLimiter
 from src.services.ledger import service as ledger_module
 from src.services.sealed import events, openings, products
-from tests.ledger_helpers import card, world  # noqa: F401
+from tests.ledger_helpers import card, thing, world  # noqa: F401
 
 LEDGER_SCOPE_TABLE = {
     ("GET", "/api/v1/ledger/transactions"): "read",
@@ -26,6 +26,9 @@ LEDGER_SCOPE_TABLE = {
     ("POST", "/api/v1/ledger/transactions/{transaction_id}/receive"): "write",
     ("GET", "/api/v1/ledger/lots"): "read",
     ("GET", "/api/v1/ledger/balance"): "read",
+    ("GET", "/api/v1/ledger/status"): "read",
+    ("GET", "/api/v1/ledger/repair"): "admin",
+    ("POST", "/api/v1/ledger/repair"): "admin",
     ("GET", "/api/v1/ledger/operations"): "read",
     ("POST", "/api/v1/ledger/undo"): "write",
     ("GET", "/api/v1/sealed/products"): "read",
@@ -70,7 +73,7 @@ def api(world, tmp_path, monkeypatch):  # noqa: F811
     keys = ApiKeyService(tmp_path / "api_keys.json")
     monkeypatch.setattr(auth_middleware, "api_key_service", keys)
     monkeypatch.setattr(auth_middleware, "api_key_auth_limiter", FailedAttemptLimiter(max_failures=500))
-    secrets = {scope: keys.create_key(scope, scope).key for scope in ("read", "write")}
+    secrets = {scope: keys.create_key(scope, scope).key for scope in ("read", "write", "admin")}
     client = TestClient(main.app, follow_redirects=False)
 
     def send(method, path, body=None, scope="write", key=None, **params):
@@ -100,8 +103,10 @@ def test_every_route_is_listed_and_enforces_its_scope(api):
         path = re.sub(r"\{pack\}", "1", path.removeprefix("/api/v1"))
         path = re.sub(r"\{\w+\}", "nothing", path)
         assert api(method, path, scope=None).status_code == 401, path
-        if needed == "write":
+        if needed != "read":
             assert api(method, path, {}, scope="read").status_code == 403, path
+        if needed == "admin":
+            assert api(method, path, {}, scope="write").status_code == 403, path
 
 
 def test_a_box_from_purchase_to_settlement(api):
@@ -286,3 +291,28 @@ def test_the_schema_describes_all_answers():
     schema = get_openapi(title="t", version="1", routes=routes)
     names = set(schema["components"]["schemas"])
     assert {"OpeningDetail", "SuggestionOut", "OpeningEventOut", "TransactionOut", "ProductOut"} <= names
+
+
+def test_a_damaged_ledger_answers_clearly_and_can_be_repaired_over_http(api, world):  # noqa: F811
+    for key in "abc":
+        ok(api("POST", "/ledger/transactions", {"type": "buy", "date": "2026-12-01", "lines": [
+            {"item": dump(thing(key)), "quantity": 1, "amount": "1.00"}]}), 201)
+    assert ok(api("GET", "/ledger/status", scope="read")) == {"state": "ok", "entries": 3, "line": None, "reason": ""}
+    with open(world.path, "rb") as handle:
+        first, _, third = handle.read().splitlines()
+    with open(world.path, "wb") as handle:
+        handle.write(first + b"\n" + third + b"\n")
+
+    refused = api("GET", "/ledger/transactions", scope="read")
+    assert refused.status_code == 503 and refused.json()["detail"]["code"] == "ledger_damaged"
+    assert refused.json()["detail"]["line"] == 2
+    part = api("GET", "/ledger/transactions", scope="read", allow_incomplete=True)
+    assert len(ok(part)["transactions"]) == 1 and part.headers["X-Ledger-Incomplete"] == "line 2"
+    assert api("GET", "/ledger/transactions", scope="read").status_code == 503
+    assert ok(api("GET", "/ledger/status", scope="read"))["state"] == "damaged"
+
+    shown = ok(api("GET", "/ledger/repair", scope="admin"))
+    assert (shown["can_save"], shown["needs_acceptance"], shown["balance"]["acquired"]) == (True, False, "3.00")
+    assert api("POST", "/ledger/repair", {"token": "old"}, scope="admin").status_code == 409
+    assert ok(api("POST", "/ledger/repair", {"token": shown["token"]}, scope="admin"))["entries"] == 3
+    assert ok(api("GET", "/ledger/transactions", scope="read"))["transactions"][2]["date"] == "2026-12-01"

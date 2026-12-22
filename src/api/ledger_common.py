@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Callable, TypeVar
 
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Query, Request, Response
 
+from src.services.ledger import service as ledger
 from src.services.ledger.book import LedgerError
-from src.services.ledger.journal import JournalError
+from src.services.ledger.journal import JournalError, JournalFault
+from src.services.ledger.repair import RepairRefused
 from src.services.ledger.service import ConflictError, NotFoundError
 from src.services.sealed.openings import IncompleteOpening, MissingValues
 
@@ -36,10 +38,26 @@ async def call(func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         raise _error(409, "not_all_recorded", str(exc), packs=exc.packs, cards=exc.cards) from None
     except MissingValues as exc:
         raise _error(422, "missing_values", str(exc), fields=exc.fields) from None
+    except JournalFault as exc:
+        raise _error(503, f"ledger_{exc.fault.kind}", str(exc), line=exc.fault.line) from None
     except JournalError as exc:
         raise _error(503, "ledger_unavailable", str(exc)) from None
+    except RepairRefused as exc:
+        raise _error(409, "repair_refused", str(exc)) from None
     except ValueError as exc:
         raise _error(422, "invalid", str(exc)) from None
+
+
+async def incomplete_reads(request: Request, response: Response, allow_incomplete: bool = Query(
+        False, description="If the ledger is damaged: answer with what comes before the damaged line. "
+                           "The header X-Ledger-Incomplete then names that line; figures are incomplete.")) -> None:
+    """Router dependency: without it a damaged ledger answers 503 ``ledger_damaged``."""
+    if not allow_incomplete or request.method != "GET":
+        return
+    ledger.allow_incomplete.set(True)
+    fault = await call(ledger.ledger_service.fault)
+    if fault is not None:
+        response.headers["X-Ledger-Incomplete"] = f"line {fault.line}"
 
 
 def change_fields(outcome: Any) -> dict:
