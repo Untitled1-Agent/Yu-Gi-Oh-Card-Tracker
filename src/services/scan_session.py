@@ -224,7 +224,7 @@ Reader = Literal["automatic", "accurate", "fast", "doctr"]
 
 
 class SessionSettings(BaseModel):
-    collection: Optional[str] = None  # chosen for scans; without it they go to the open one: preferences.where_cards_go()
+    collection: Optional[str] = None  # where scans go; set with the first one, see scanning.start_with()
     before_merge: Optional[str] = None  # it was chosen, and is a part of ``collection`` now
     defaults: Defaults = Defaults()
     same_for_all: SameForAll = SameForAll()

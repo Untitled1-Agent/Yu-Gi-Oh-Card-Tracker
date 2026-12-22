@@ -1,7 +1,7 @@
-import { expect, type Page } from "@playwright/test";
+import { type Browser, expect, type Page } from "@playwright/test";
 
 import { test } from "../quiet";
-import { change, makeCollection, openSignedIn, ownCollection } from "../app/helpers";
+import { change, makeCollection, openSignedIn, ownCollection, signIn } from "../app/helpers";
 import { copiesIn as saved, emptySession, scanned, test as scanTest } from "../scan/session";
 import { noSealed, opened, openingsNow } from "../sealed/helpers";
 
@@ -177,6 +177,88 @@ test("a second device never shows another collection while one is renamed", asyn
   await expect(toast(page, "You are now in")).toBeHidden();
 });
 
+/** Scanning into an opened product, with the real choices of the server and nothing chosen for scans. */
+async function scanning(page: Page, name: string): Promise<string> {
+  const file = await emptySession(page, name);
+  await page.context().unroute("**/api/v1/preferences");
+  await noSealed(page);
+  await change(page, "PATCH", "/scan/session", { collection: null });
+  await choose(page, file);
+  await opened(page, "Fictional box");
+  return file;
+}
+const recorded = async (page: Page) => (await openingsNow(page)).map(({ cards }) => cards.recorded);
+const targetOf = async (page: Page) => ((await (await page.request.get("/api/v1/scan/session")).json()) as { target: { collection: string | null } }).target.collection;
+async function openInBar(page: Page, file: string): Promise<void> {
+  await page.locator(".chooser button").click();
+  await page.getByRole("menu").getByText(nameOf(file), { exact: true }).click();
+  await expect(open(page)).toHaveText(nameOf(file));
+}
+async function otherDevice(browser: Browser): Promise<Page> {
+  const page = await (await browser.newContext({ baseURL: test.info().project.use.baseURL! })).newPage();
+  await signIn(page);
+  return page;
+}
+
+scanTest("new cards stay with the collection that was open when scanning began, whatever a second device opens", async ({ page, browser }) => {
+  const file = await scanning(page, "Mine");
+  const [helper, look] = [await otherDevice(browser), await otherDevice(browser)];
+  const other = await makeCollection(look, "Only looked at");
+  await page.goto("/scan");
+  await expect.poll(() => targetOf(page)).toBe(file);
+  await scanned(helper, { number: 12 });
+  await expect.poll(() => recorded(page), { timeout: 15_000 }).toEqual([1]);
+  await look.goto("/cards");
+  await openInBar(look, other);
+  await makeCollection(look, "0 the first by name");
+  await scanned(helper, { number: 28 });
+  await expect.poll(() => recorded(page), { timeout: 15_000 }).toEqual([2]);
+  expect([await saved(page, file), await saved(page, other)]).toEqual([2, 0]);
+  await expect(open(page)).toHaveText(nameOf(file));
+  await expect(page.getByText("New cards still go to")).toBeHidden();
+  await noSealed(page);
+  await helper.context().close();
+  await look.context().close();
+});
+
+scanTest("the scan page begins with the collection of its own device, also if that choice never reached the server", async ({ page }) => {
+  const file = await scanning(page, "Before");
+  await noSealed(page);
+  const wanted = await makeCollection(page, "Wanted");
+  await page.route("**/api/v1/preferences", (route) => (route.request().method() === "PATCH" ? route.abort("connectionreset") : route.fallback()));
+  await page.goto("/cards");
+  await expect(open(page)).toHaveText(nameOf(file));
+  await openInBar(page, wanted);
+  await page.goto("/scan");
+  await expect.poll(() => targetOf(page)).toBe(wanted);
+});
+
+scanTest("another collection opened on this device is offered for new cards, once", async ({ page }) => {
+  const file = await scanning(page, "Mine");
+  await noSealed(page);
+  const next = await makeCollection(page, "Next");
+  await page.goto("/scan");
+  await expect.poll(() => targetOf(page)).toBe(file);
+  await page.goto("/cards");
+  await openInBar(page, next);
+  await page.goto("/scan");
+  const offer = page.getByText(`New cards still go to '${nameOf(file)}'. Change to '${nameOf(next)}'?`);
+  await expect(offer).toBeVisible();
+  expect(await targetOf(page)).toBe(file);
+  await page.getByRole("button", { name: "Keep", exact: true }).click();
+  await expect(offer).toBeHidden();
+  await page.reload();
+  await expect(page.locator(".scan-new")).toBeVisible();
+  await expect(offer).toBeHidden();
+  await page.goto("/cards");
+  await openInBar(page, file);
+  await openInBar(page, next);
+  await page.goto("/scan");
+  await page.getByRole("button", { name: "Change", exact: true }).click();
+  await expect.poll(() => targetOf(page)).toBe(next);
+  await expect(offer).toBeHidden();
+});
+
 // Here, because it needs the real choices of the server too.
 scanTest("cards for an opened product go to the open collection as long as none was chosen for scans, and ask when that is deleted", async ({ page }) => {
   const file = await emptySession(page, "Never chosen");
@@ -184,9 +266,8 @@ scanTest("cards for an opened product go to the open collection as long as none 
   await change(page, "PATCH", "/scan/session", { collection: null });
   await choose(page, file);
   await opened(page, "Fictional box");
-  const recorded = async () => (await openingsNow(page)).map(({ cards }) => cards.recorded);
   await scanned(page, { number: 12 });
-  await expect.poll(recorded, { timeout: 15_000 }).toEqual([1]);
+  await expect.poll(() => recorded(page), { timeout: 15_000 }).toEqual([1]);
   expect(await saved(page, file)).toBe(1);
 
   const next = await makeCollection(page, "Next one", []);
@@ -196,9 +277,9 @@ scanTest("cards for an opened product go to the open collection as long as none 
   const where = page.getByLabel(`'${nameOf(file)}' was deleted. Save these cards to`);
   await expect(where).toHaveValue("");
   await expect(page.getByRole("button", { name: /^Save \d/ })).toBeHidden();
-  expect(await recorded()).toEqual([1]);
+  expect(await recorded(page)).toEqual([1]);
   await where.selectOption(next);
-  await expect.poll(recorded, { timeout: 15_000 }).toEqual([2]);
+  await expect.poll(() => recorded(page), { timeout: 15_000 }).toEqual([2]);
   expect(await saved(page, next)).toBe(1);
   await noSealed(page);
 });

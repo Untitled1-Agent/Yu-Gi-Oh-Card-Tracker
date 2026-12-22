@@ -2,6 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { api, take } from "../../api/client";
 import { ApiError } from "../../api/errors";
+import { forNewCards } from "../../data/device";
 import type { CaptureMeta } from "./capture";
 import { Outbox } from "./outbox";
 
@@ -12,7 +13,7 @@ export const setScanning = (scanning: boolean): void => void (isScanning = scann
 export async function send(picture: Blob, meta: CaptureMeta) {
   const form = new FormData();
   form.append("frame", picture, "frame.jpg");
-  form.append("meta", JSON.stringify({ ...meta, ...(meta.camera && isScanning && { camera: "holds" }) }));
+  form.append("meta", JSON.stringify({ ...meta, open_collection: forNewCards(), ...(meta.camera && isScanning && { camera: "holds" }) }));
   return take(api.POST("/api/v1/scan/captures", { body: form as unknown as { frame: string; meta: string } })); // the client sends a form as it is
 }
 /** Refused for good are only pictures the server cannot use; everything else passes. */

@@ -12,7 +12,7 @@ import { collectionRenamed, freeName, nameProblem, OF_A_COLLECTION, setCollectio
 import { collectionName, useOpenCollection } from "../../data/openCollection";
 import { evaluate } from "../../data/query/evaluate";
 import { EMPTY_FILTER } from "../../data/query/filter";
-import { fileNow } from "../../data/renames";
+import { fileNow, renamesNow, useFileNow } from "../../data/renames";
 import { timeWords } from "../../data/text";
 import { sayWithUndo } from "../../data/undo";
 import { Button } from "../../ui/Button";
@@ -36,7 +36,7 @@ const WINDOWS = { new: NewCollection, rename: Rename, export: Export, delete: De
 export function CollectionWindow({ task, file, onClose }: { task: CollectionTask; file: string | null; onClose: () => void }) {
   const [about] = useState(file); // the window stays with it when another one is opened behind it
   const Window = WINDOWS[task];
-  const now = about ? fileNow(about) : ""; // another device may have renamed it since
+  const now = useFileNow(about ?? ""); // another device may have renamed it since
   return <Window file={now} was={about ?? ""} onClose={onClose} />;
 }
 
@@ -79,8 +79,9 @@ function Rename({ file, was, onClose }: Props) {
     refreshes: OF_A_COLLECTION,
     onSaved: (_, { from, to }) => {
       collectionRenamed(client, from, to);
+      const since = renamesNow();
       sayWithUndo(client, `${collectionName(from)} is now called ${collectionName(to)}`, OF_A_COLLECTION, async (once) => {
-        const now = fileNow(to); // it may have been renamed again
+        const now = fileNow(to, since); // it may have been renamed again
         await rename(now, from, once);
         collectionRenamed(client, now, from);
       });

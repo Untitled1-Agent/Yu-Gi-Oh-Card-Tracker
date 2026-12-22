@@ -341,7 +341,8 @@ Whole tables as columns, for clients that keep a copy:
 - `GET /app/vocabulary` (names and short forms of rarities, conditions, languages)
 - `GET /collections/{f}/compact` (every stack; send `If-None-Match` to get `304` if nothing changed). An old version answers `404` with code `version_changed`; then ask for the manifest again.
 - `GET /app/search?q=` finds cards in spite of typing errors.
-- `GET/PATCH /preferences`: the last choices of the web app; `choices` holds small ones by page and name (`storages.sort`), `null` forgets one. `former_collections` and `replaced_collection` are kept by the server: if the open collection is deleted, the last one before it is open on every device, otherwise the first by name
+- `GET /collections`: the file names, and with them `moves`: the last 500 renames, merges, deletions and returns, numbered. Every browser keeps its own open collection and follows what happened since it asked last; if the list does not go back that far, it asks which one to open
+- `GET/PATCH /preferences`: the last choices of the web app; `choices` holds small ones by page and name (`storages.sort`), `null` forgets one. `former_collections` and `replaced_collection` are kept by the server: `collection` is where a new browser starts, and what a client means that names none. If it is deleted, the last one before it takes its place. Without any choice only a single collection is taken, never one of several
 
 ### Money
 

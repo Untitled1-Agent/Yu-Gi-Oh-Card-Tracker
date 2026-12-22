@@ -16,6 +16,7 @@ def web(server, tmp_path, monkeypatch):  # noqa: F811
     files = PersistenceManager(data_dir=str(tmp_path / "data" / "collections"))
     files.rename_listeners.append(preferences.collection_renamed)
     files.delete_listeners.append(preferences.collection_deleted)
+    files.back_listeners.append(preferences.collection_back)
     files.merge_listeners.append(preferences.merge_undone)
     scan = Scanner(tmp_path / "scan").session
     monkeypatch.setattr(scanning, "scan_session", scan)
@@ -69,20 +70,27 @@ def test_the_one_that_was_open_before_opens_again(web):
     assert opened(web) == (None, "Gamma.json")
 
 
-def test_without_one_before_the_first_by_name_opens(web):
-    choose(web, "Alpha")  # the first was open anyway
+def test_without_one_before_none_of_several_is_taken(web):
+    choose(web, "Alpha")
     web("DELETE", "/collections/Alpha.json")
-    assert opened(web) == ("beta.json", "Alpha.json")
+    assert opened(web) == (None, "Alpha.json")
+    assert target(web) == (None, "Alpha.json")
 
 
-def test_the_first_one_counts_as_open_before_anybody_chose(web):
+def test_nothing_stored_the_only_collection_is_taken_and_none_of_several(web):
+    assert target(web) == (None, None)
+    web("POST", "/collections/Gamma.json/rename", {"new_name": "Aaa"})
+    assert target(web) == (None, None), "another first one by name changes nothing"
+    web("DELETE", "/collections/Aaa.json")
+    web("DELETE", "/collections/beta.json")
+    assert target(web) == ("Alpha.json", None)
+
+
+def test_a_damaged_file_is_as_if_nothing_was_stored(web):
     choose(web, "Gamma")
-    assert web("GET", "/preferences")["former_collections"] == ["Alpha.json"]
-    web("PATCH", "/preferences", {"collection": None})
-    web("DELETE", "/collections/Gamma.json")
-    assert web("GET", "/preferences")["replaced_collection"] is None  # it was not the open one
-    web("DELETE", "/collections/Alpha.json")
-    assert opened(web) == ("beta.json", "Alpha.json")
+    with open(preferences.preferences_path(), "w", encoding="utf-8") as file:
+        file.write("{")
+    assert target(web) == (None, None)
 
 
 def test_deleting_another_one_changes_nothing(web):
@@ -108,12 +116,61 @@ def test_undo_of_a_merge_goes_back_to_the_one_before_it(web):
 
 
 def test_new_cards_go_to_the_open_collection_until_one_is_chosen_for_them(web):
-    assert target(web) == ("Alpha.json", None), "nobody has ever chosen anything"
     choose(web, "beta")
     assert target(web) == ("beta.json", None)
     web("PATCH", "/scan/session", {"collection": "Gamma.json"})
     choose(web, "Alpha")
     assert target(web) == ("Gamma.json", None)
+
+
+def test_new_cards_stay_with_the_collection_that_was_open_where_scanning_began(web):
+    choose(web, "beta")
+    web("PATCH", "/scan/session", {"open_collection": "Gamma.json"})  # the device that scans has another one open
+    assert target(web) == ("Gamma.json", None)
+    choose(web, "Alpha")  # a second device looks at another one, and opens its scan page
+    web("PATCH", "/scan/session", {"open_collection": "Alpha.json"})
+    assert target(web) == ("Gamma.json", None)
+    web("PATCH", "/scan/session", {"collection": "beta.json"})
+    assert target(web) == ("beta.json", None)
+
+
+def test_scanning_that_begins_with_a_deleted_collection_asks(web):
+    choose(web, "beta")
+    web("PATCH", "/scan/session", {"open_collection": "Lost.json"})  # deleted while this device was away
+    assert target(web) == (None, "Lost.json")
+
+
+def since(web, last):
+    now = web("GET", "/collections")["moves"]
+    return [(one["kind"], one["file"], one["to"]) for one in now["moves"] if one["number"] > last]
+
+
+def test_what_became_of_collections_is_numbered_for_devices_that_were_closed(web):
+    last = web("GET", "/collections")["moves"]["last"]
+    web("POST", "/collections/Alpha.json/rename", {"new_name": "Delta"})
+    web("POST", "/collections/Delta.json/rename", {"new_name": "Echo"})
+    web("POST", "/collections", {"name": "Alpha"}, 201)
+    made = merge(web, "beta", "Gamma")
+    gone = web("DELETE", "/collections/beta.json")
+    web("POST", f"/collections/deleted/{gone['deleted_id']}/restore")
+    web("POST", f"/collections/merges/{made['merge_id']}/undo")
+    assert since(web, last) == [("renamed", "Alpha.json", "Delta.json"), ("renamed", "Delta.json", "Echo.json"), ("merged", "beta.json", "All.json"),
+                                ("back", "beta.json", "beta.json"), ("deleted", "All.json", None)]
+
+
+def test_a_merged_collection_opens_when_the_old_one_is_deleted(web):
+    choose(web, "beta")
+    merge(web, "beta", "Gamma")
+    web("DELETE", "/collections/beta.json")
+    assert opened(web) == ("All.json", None)
+
+
+def test_the_list_of_moves_has_a_limit_and_counts_on(web, monkeypatch):
+    monkeypatch.setattr(preferences, "MOST_MOVES", 2)
+    for old, new in (("Alpha", "A1"), ("A1", "A2"), ("A2", "A3")):
+        web("POST", f"/collections/{old}.json/rename", {"new_name": new})
+    now = web("GET", "/collections")["moves"]
+    assert [one["number"] for one in now["moves"]] == [now["last"] - 1, now["last"]] and now["list"]
 
 
 def test_new_cards_ask_when_their_collection_is_gone(web):
@@ -170,7 +227,7 @@ def test_what_the_server_keeps_cannot_be_sent(web):
     choose(web, "beta")
     web("PATCH", "/preferences", {"former_collections": ["Gamma.json"], "replaced_collection": "Gamma.json"})
     now = web("GET", "/preferences")
-    assert (now["former_collections"], now["replaced_collection"]) == (["Alpha.json"], None)
+    assert (now["former_collections"], now["replaced_collection"]) == ([], None)
 
 
 @pytest.mark.parametrize("method, path, body", [
@@ -186,3 +243,15 @@ def test_a_change_for_a_collection_that_is_gone_is_refused(web, method, path, bo
     detail = web(method, f"/collections/beta.json{path}", body, 404)["detail"]
     assert "The collection 'beta' was deleted or renamed." in str(detail)
     assert before == {name: web("GET", f"/collections/{name}.json") for name in ("Alpha", "Gamma")}
+
+
+def test_a_deleted_one_that_is_brought_back_is_open_again_unless_somebody_chose_since(web):
+    choose(web, "Alpha")
+    choose(web, "beta")
+    gone = web("DELETE", "/collections/beta.json")
+    web("POST", f"/collections/deleted/{gone['deleted_id']}/restore")
+    assert target(web) == ("beta.json", None)
+    gone = web("DELETE", "/collections/beta.json")
+    choose(web, "Gamma")
+    web("POST", f"/collections/deleted/{gone['deleted_id']}/restore")
+    assert target(web) == ("Gamma.json", None)

@@ -1,6 +1,7 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
+import { deviceNow } from "./device";
 import { type Preferences, preferencesQuery, rememberChoice } from "./preferences";
 
 /** A server that keeps choices. `answer` holds back or breaks its answers. */
@@ -35,7 +36,7 @@ afterEach(() => vi.unstubAllGlobals());
 test("a choice holds at once and goes to the server", async () => {
   rememberChoice(client, { collection: "B.json" });
   expect(open()).toBe("B.json");
-  expect(client.getQueryData(preferencesQuery.queryKey)?.former_collections).toEqual(["A.json"]);
+  expect(deviceNow()).toMatchObject({ collection: "B.json", former_collections: ["A.json"] });
   await vi.waitFor(() => expect(sent).toEqual([{ collection: "B.json" }]));
 });
 

@@ -1,7 +1,7 @@
 import { expect, type Page } from "@playwright/test";
 
 import { test } from "../quiet";
-import { change, expectAccessible, expectNoSidewaysScroll, isPhone, later, makeCollection, openSignedIn, ownCollection, ownPreferences } from "../app/helpers";
+import { change, expectAccessible, expectNoSidewaysScroll, isPhone, later, makeCollection, onlyCollections, openSignedIn, ownCollection, ownPreferences } from "../app/helpers";
 
 const DRAGON = { card_id: 1024, set_code: "DS18-EN024", rarity: "Common", quantity: 2 };
 const RARE = { card_id: 1024, set_code: "DS23-EN024", rarity: "Rare" };
@@ -92,7 +92,7 @@ test("without cards it says how to begin; all collections count together", async
   await expect(part(page, "What you own")).toHaveCount(0);
   await expectAccessible(page);
   const [one, two] = [await makeCollection(page, "One", [DRAGON]), await makeCollection(page, "Two", [KNIGHT])];
-  await page.route("**/api/v1/collections", (route) => route.fulfill({ json: { collections: [empty, one, two] } }));
+  await onlyCollections(page, [empty, one, two]);
   await ownPreferences(page, { collection: empty, owned_from: "all" });
   await page.reload();
   await expect(part(page, "Collection")).toContainText("3 copies");

@@ -78,7 +78,7 @@ class ScanAutoSlot(BaseModel):
 
 
 class ScanSettings(BaseModel):
-    collection: Optional[str] = Field(..., description="Chosen for scanned cards; null: they go to the open one, see `target`")
+    collection: Optional[str] = Field(..., description="Where scanned cards go. null: no card was scanned yet and nobody chose, see `target`")
     defaults: ScanDefaults
     same_for_all: ScanSameForAll
     auto_slot: ScanAutoSlot
@@ -185,6 +185,8 @@ class ScanSessionChange(Strict):
     """Only what is sent changes."""
 
     collection: Optional[str] = None
+    open_collection: Optional[str] = Field(None, max_length=255, description="The collection open on this device. Taken as `collection` if none was "
+                                                                             "chosen yet; from then on only a choice changes it")
     defaults: Optional[ScanDefaultsChange] = None
     same_for_all: Optional[ScanSameForAllChange] = None
     auto_slot: Optional[ScanAutoSlotChange] = None
@@ -242,6 +244,7 @@ class CaptureMeta(Strict):
     rotation: Optional[Literal[0, 90, 180, 270]] = Field(None, description="Default: that of the session")
     place: Optional[CapturePlace] = Field(None, description="What the page showed for new cards when the picture was taken. The card gets "
                                                             "this, also if it is read after a change. Default: the settings when it arrives")
+    open_collection: Optional[Annotated[str, StringConstraints(max_length=255)]] = Field(None, description="As in `PATCH /scan/session`")
     recording: Optional[Annotated[str, StringConstraints(max_length=64)]] = Field(None, description="The running recording of `/scan/lab/recordings` "
                                                                                               "that this picture belongs to")
     browser_ms: Optional[float] = Field(None, description="For the recording: the page's clock when the picture was taken")

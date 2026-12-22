@@ -18,6 +18,7 @@ import pytest
 from src.api import common, routes_imports
 from src.core import live
 from src.core.models import ApiCard, ApiCardSet, Collection, CollectionCard, CollectionEntry, CollectionVariant, StorageDefinition
+from src.services import preferences
 from src.services.import_drafts import pdf, pdf_child, reader
 from src.services.import_drafts import service as drafts
 from src.services.import_drafts.reader import UnreadableSource
@@ -831,4 +832,11 @@ def test_the_only_collection_is_taken_unless_the_page_wants_to_ask(imports):
     text = "name,set_code,quantity\nTest Dragon,TDE-EN001,1"
     assert read(imports, text).draft.options.collection == "main.json"
     asked = read(imports, text + "\n", collection=None)
+    assert asked.draft.options.collection is None and asked.plan.block_reason == "Choose the collection."
+
+
+def test_a_chosen_collection_that_is_gone_is_asked_about_also_if_only_one_is_left(imports, tmp_path, monkeypatch):
+    monkeypatch.setattr(preferences, "preferences_path", lambda: str(tmp_path / "preferences.json"))
+    preferences.update_preferences({"collection": "gone.json"})
+    asked = read(imports, "name,set_code,quantity\nTest Dragon,TDE-EN001,1")
     assert asked.draft.options.collection is None and asked.plan.block_reason == "Choose the collection."

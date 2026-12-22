@@ -6,8 +6,9 @@ import { api, take } from "../api/client";
 import { collectionQuery } from "../data/catalog";
 import { type Once, useChange } from "../data/change";
 import { collectionDeleted, deletingHere, deletionFailed, goneText, OF_A_COLLECTION, setCollections } from "../data/collectionNames";
+import { deviceNow } from "../data/device";
 import { collectionName, lastShown } from "../data/openCollection";
-import { preferencesQuery, rememberChoice } from "../data/preferences";
+import { rememberChoice } from "../data/preferences";
 import { sayWithUndo } from "../data/undo";
 import { Button } from "./Button";
 import { Dialog } from "./Dialog";
@@ -48,7 +49,7 @@ export function DeleteCollection({ file, was, onClose }: Props) {
           await take(api.POST("/api/v1/collections/deleted/{deleted_id}/restore", { params: { path: { deleted_id: gone.deleted_id } }, headers: once }));
           setCollections(client, (files) => (files.includes(filename) ? files : [...files, filename]));
           // Open again, unless somebody has chosen another one since.
-          isOpen = next !== undefined && client.getQueryData(preferencesQuery.queryKey)?.replaced_collection === filename;
+          isOpen = next !== undefined && deviceNow()?.replaced_collection === filename;
           if (isOpen) rememberChoice(client, { collection: filename });
         };
         sayWithUndo(client, said, OF_A_COLLECTION, restore, undefined, () => `'${collectionName(filename)}' is back.${isOpen ? ` You are now in '${collectionName(filename)}'.` : ""}`);

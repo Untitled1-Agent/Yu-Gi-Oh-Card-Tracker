@@ -18,6 +18,7 @@ const isNotKept = (code) => (isForm(code) && !/\buseFormCollection\(/.test(code)
 
 /** Looked at one by one: how often, and why nothing can land in another collection. */
 const ALLOWED = {
+  "app/CollectionChooser.tsx": [1, "asks which one to open; nothing is saved into it"],
   "app/DevComponents.tsx": [1, "only in development"],
   "areas/add/AddByHandPage.tsx": [8, "each addition is queued with the collection on the page at the press; its windows close with it"],
   "areas/add/NewCopiesDialog.tsx": [1, "the start of a choice that stands in the window"],
@@ -28,6 +29,7 @@ const ALLOWED = {
   "areas/decks/DeckTools.tsx": [1, "a choice that stands in the window; nothing is saved into a collection"],
   "areas/import/ImportPage.tsx": [2, "the start of the import, which names it and asks; the file is the one to read"],
   "areas/lab/LabPage.tsx": [1, "a file to read"],
+  "areas/scan/ScanPage.tsx": [1, "an offer that names it; cards go to the target, which the server keeps"],
   "areas/sealed/TickDialog.tsx": [1, "stands in the window, and asks if it is gone"],
   "areas/settings/Backup.tsx": [1, "a backup"],
   "ui/DeleteCollection.tsx": [2, "about the collection it names"],

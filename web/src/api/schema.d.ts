@@ -947,7 +947,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List Collections */
+        /**
+         * List Collections
+         * @description All collections, and what became of those that were renamed, merged or deleted.
+         */
         get: operations["list_collections_api_v1_collections_get"];
         put?: never;
         /** Create Collection */
@@ -9100,6 +9103,38 @@ export interface components {
         CollectionListResponse: {
             /** Collections */
             collections: string[];
+            moves: components["schemas"]["CollectionMoves"];
+        };
+        /** CollectionMove */
+        CollectionMove: {
+            /** Number */
+            number: number;
+            /**
+             * Kind
+             * @description merged: it was deleted, and its copies are in `to`. back: a deleted one was brought back, as `to`
+             * @enum {string}
+             */
+            kind: "renamed" | "merged" | "deleted" | "back";
+            /**
+             * File
+             * @description Its file name until then
+             */
+            file: string;
+            /** To */
+            to?: string | null;
+        };
+        /**
+         * CollectionMoves
+         * @description The latest ones, oldest first. A client that keeps the name of a collection applies those after the `last` it has
+         *     seen, in order. If the next one is missing, or `list` is another one, it cannot know and has to ask.
+         */
+        CollectionMoves: {
+            /** List */
+            list: string;
+            /** Last */
+            last: number;
+            /** Moves */
+            moves: components["schemas"]["CollectionMove"][];
         };
         /** CollectionRenameRequest */
         CollectionRenameRequest: {
@@ -19114,6 +19149,11 @@ export interface components {
         ScanSessionChange: {
             /** Collection */
             collection?: string | null;
+            /**
+             * Open Collection
+             * @description The collection open on this device. Taken as `collection` if none was chosen yet; from then on only a choice changes it
+             */
+            open_collection?: string | null;
             defaults?: components["schemas"]["ScanDefaultsChange"] | null;
             same_for_all?: components["schemas"]["ScanSameForAllChange"] | null;
             auto_slot?: components["schemas"]["ScanAutoSlotChange"] | null;
@@ -19207,7 +19247,7 @@ export interface components {
         ScanSettings: {
             /**
              * Collection
-             * @description Chosen for scanned cards; null: they go to the open one, see `target`
+             * @description Where scanned cards go. null: no card was scanned yet and nobody chose, see `target`
              */
             collection: string | null;
             defaults: components["schemas"]["ScanDefaults"];

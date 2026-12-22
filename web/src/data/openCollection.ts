@@ -3,22 +3,24 @@ import { useEffect, useEffectEvent, useState, useSyncExternalStore } from "react
 import { useLocation } from "react-router";
 
 import { api, take } from "../api/client";
+import { deviceNow, followMoves, settle, useDevice } from "./device";
 import { preferencesQuery, useRememberChoice } from "./preferences";
-import { SHOWN } from "./recent";
-import { fileNow } from "./renames";
-import { openFile, openHere, page as onPage, replacedBy } from "./whichOpen";
+import { fileNow, renamesNow } from "./renames";
+import { openFile, replacedBy } from "./whichOpen";
 
 export const collectionsQuery = queryOptions({
   queryKey: ["collections", "list"],
-  queryFn: async ({ signal, client }) => {
-    const { collections } = await take(api.GET("/api/v1/collections", { signal }));
-    // The open one is gone. The server knows which one is open now; without its answer the page finds the same by itself.
-    const chosen = client.getQueryData(preferencesQuery.queryKey)?.collection;
-    for (const there of collections) for (const marks of [deleted, missing]) marks.delete(there);
-    if (chosen && !collections.includes(fileNow(chosen))) {
-      missing.add(chosen);
-      await client.fetchQuery({ ...preferencesQuery, staleTime: 0 }).catch(() => undefined);
+  queryFn: async ({ signal }) => {
+    const ask = () => take(api.GET("/api/v1/collections", { signal }));
+    let { collections, moves } = await ask();
+    const open = lastShown();
+    const isLost = () => open !== undefined && !collections.includes(open) && !moves.moves.some(({ number, file }) => file === open && number > (deviceNow()?.seen ?? 0));
+    if (isLost()) { // it is being renamed or deleted at this moment, and what became of it follows
+      await new Promise((done) => setTimeout(done, 300));
+      ({ collections, moves } = await ask());
     }
+    for (const there of collections) deleted.delete(there);
+    for (const gone of followMoves(moves)) deleted.add(gone);
     return collections;
   },
 });
@@ -40,6 +42,8 @@ export interface OpenCollection {
   error: Error | null;
   /** It was open and is gone, and nobody has chosen another one since. What nobody named a collection for has to ask. */
   replaced: string | undefined;
+  /** Also if nobody ever chose one of several. */
+  asks: boolean;
   /** For pages that count what is owned; the others work with `file`. */
   from: OwnedFrom;
   choose: (file: string) => void;
@@ -60,55 +64,40 @@ const listen = (listener: () => void) => {
   return () => void listeners.delete(listener);
 };
 
-/** What this page showed last; before it has shown any, what this browser did. */
-export function lastShown(): string | undefined {
-  if (onPage.shown !== undefined) return onPage.shown ?? undefined;
-  try {
-    return localStorage.getItem(SHOWN) ?? undefined;
-  } catch {
-    return undefined; // the browser keeps nothing
-  }
-}
-function setShown(file: string | null): void {
-  onPage.shown = file;
-  if (file === onPage.chosen) onPage.chosen = undefined; // from now on it is what the page shows
-  try {
-    if (file === null) localStorage.removeItem(SHOWN);
-    else localStorage.setItem(SHOWN, file);
-  } catch {}
-}
+/** Before the page has shown any: what this device had open. */
+let shown = deviceNow()?.collection;
+export const lastShown = (): string | undefined => shown ?? undefined;
 /** Deleted from this page, which says so itself. */
 export const told = new Set<string>();
 /** Of these the server said that they were deleted. */
 export const deleted = new Set<string>();
-/** The list came without them, and is not on the page yet. */
-const missing = new Set<string>();
-let replacedBefore: string | null | undefined; // undefined: nothing was shown yet
 
 /** For code outside a page: the collection that is open. */
-export const openNow = (client: QueryClient): string | null | undefined =>
-  openHere(client.getQueryData(preferencesQuery.queryKey), client.getQueryData(collectionsQuery.queryKey), lastShown());
+export function openNow(client: QueryClient): string | null | undefined {
+  const files = client.getQueryData(collectionsQuery.queryKey);
+  return files && openFile(deviceNow() ?? client.getQueryData(preferencesQuery.queryKey), files);
+}
 
 /** Once for the whole app: `say` when the open collection is gone and another one is open instead, whoever deleted it. */
 export function useCollectionGone(say: (gone: string, next: string | null, isDeleted: boolean) => void): void {
-  const { file, files, replaced } = useOpenCollection();
+  const { file, files } = useOpenCollection();
+  const start = useQuery(preferencesQuery).data;
   const tell = useEffectEvent(say);
   useEffect(() => {
     if (file === undefined || !files) return;
     const last = lastShown();
-    const isNew = replaced !== undefined && replacedBefore !== undefined && replacedBefore !== replaced;
-    setShown(file);
-    replacedBefore = replaced ?? null;
+    shown = file;
+    settle(files, start, last);
+    if (deviceNow()?.asks) return; // a window asks which one it is
     if (!last || last === file || fileNow(last) === file) return;
-    const isGone = !files.includes(last) || missing.has(last) || deleted.has(last) || (isNew && replaced === last);
-    const isDeleted = deleted.has(last) || replaced === last; // otherwise it may have a new name that this page has not heard of
+    const isGone = !files.includes(last) || deleted.has(last);
+    const isDeleted = deleted.has(last) || start?.replaced_collection === last;
     if (!told.delete(last) && isGone) tell(last, file, isDeleted);
-  }, [file, files, replaced]);
+  }, [file, files, start]);
 }
 
 /**
- * The collection that is open. The only way to ask for it. The choice is remembered for all devices, but a page that is
- * open elsewhere stays with its own until it is loaded again, see `openHere`.
+ * The collection that is open on this device, see `device.ts`. The only way to ask for it.
  */
 export function useOpenCollection(): OpenCollection {
   const preferences = useQuery(preferencesQuery);
@@ -116,13 +105,17 @@ export function useOpenCollection(): OpenCollection {
   const remember = useRememberChoice();
   const page = useLocation().pathname;
   const ofPage = useSyncExternalStore(listen, () => (here?.page === page ? here.file : undefined));
-  const known = preferences.data !== undefined || preferences.isError; // without the last choice, the first one is open
-  const opened = known ? openHere(preferences.data, list.data, lastShown()) : undefined;
+  const device = useDevice();
+  const known = device !== undefined || preferences.data !== undefined || preferences.isError; // without any choice, the first one is open
+  const chosen = device ?? preferences.data;
+  const opened = known && list.data ? openFile(chosen, list.data) : undefined;
+  const replaced = replacedBy(chosen, list.data);
   return {
     file: ofPage && list.data?.includes(ofPage) ? ofPage : opened,
     files: list.data,
     error: list.data ? null : list.error,
-    replaced: opened === openFile(preferences.data, list.data, lastShown()) ? replacedBy(preferences.data, list.data) : undefined,
+    replaced,
+    asks: replaced !== undefined || device?.isFirst === true,
     from: preferences.data?.owned_from ?? "open",
     choose: (collection) => {
       setHere(undefined);
@@ -150,8 +143,8 @@ export function useOtherCollection(file: string | null | undefined, close: () =>
  */
 export function useFormCollection(start?: string | null): { file: string | null | undefined; isGone: boolean } {
   const { file: opened, files } = useOpenCollection();
-  const [first, setFirst] = useState(start === undefined ? opened : start);
-  if (first === undefined && opened !== undefined) setFirst(opened);
-  const file = first && fileNow(first);
+  const [first, setFirst] = useState({ file: start === undefined ? opened : start, since: renamesNow() });
+  if (first.file === undefined && opened !== undefined) setFirst({ file: opened, since: renamesNow() });
+  const file = first.file && fileNow(first.file, first.since);
   return { file, isGone: Boolean(file && files && !files.includes(file)) };
 }

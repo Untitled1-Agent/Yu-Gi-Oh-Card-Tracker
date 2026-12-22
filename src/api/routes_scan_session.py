@@ -129,8 +129,13 @@ async def change_session(change: m.ScanSessionChange, device_id: Optional[str] =
     changes = change.changes()
     if changes.get("collection"):
         changes["collection"] = common.safe_collection_filename(str(changes["collection"]))
+    start = changes.pop("open_collection", None)
+    if start:
+        common.safe_collection_filename(str(start))
 
     def work() -> m.ScanSessionOut:
+        if start:
+            scanning.start_with(str(start))
         if changes:
             scanning.scan_session.update_settings(changes)
         return session_out(device_id).model_copy(update={"undo_id": scanning.scan_session.made_now()})
@@ -291,13 +296,17 @@ async def send_capture(request: Request) -> m.CaptureAnswer:
         raise ApiError(413, str(error), "too_large", field="frame") from None
     except scan_api.InvalidImage as error:
         raise ApiError(422, str(error), "invalid_picture", field="frame") from None
-    fields = about.model_dump(exclude={"capture_id", "device_id", "trigger", "place", "recording", "browser_ms"}, exclude_none=True)
+    fields = about.model_dump(exclude={"capture_id", "device_id", "trigger", "place", "recording", "browser_ms", "open_collection"}, exclude_none=True)
     if about.place:
         fields["place"] = about.place.model_dump()  # its null is an answer: no storage
     return m.CaptureAnswer(**await _io_bound(_submit, about, data, fields))
 
 
 def _submit(about: m.CaptureMeta, data: bytes, fields: Dict[str, Any]) -> Dict[str, Any]:
+    if about.open_collection:
+        common.safe_collection_filename(about.open_collection)
+    scanning.start_with(about.open_collection)
+
     def submit() -> Dict[str, Any]:
         return scanning.scan_session.submit(about.capture_id, data, fields, about.device_id)
 

@@ -35,6 +35,7 @@ from src.api.models import (
     CollectionCreateRequest,
     CollectionExport,
     CollectionListResponse,
+    CollectionMoves,
     CollectionRenameRequest,
     CollectionUpdateRequest,
     EntryEditRequest,
@@ -97,8 +98,15 @@ def _apply_request(
 
 @router.get("/collections", response_model=CollectionListResponse)
 async def list_collections() -> CollectionListResponse:
-    collections = await _io_bound(common.persistence_manager().list_collections)
-    return CollectionListResponse(collections=collections)
+    """All collections, and what became of those that were renamed, merged or deleted."""
+    def both() -> CollectionListResponse:
+        for _ in range(3):  # until nothing happens between the two
+            moves, files = preferences.moves(), common.persistence_manager().list_collections()
+            if preferences.moves()["last"] == moves["last"]:
+                break
+        return CollectionListResponse(collections=files, moves=CollectionMoves(**moves))
+
+    return await _io_bound(both)
 
 
 def _new_filename(name: str) -> str:
@@ -521,7 +529,6 @@ async def rename_collection(filename: str, request: CollectionRenameRequest) -> 
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     if old_name != new_name:
-        await _io_bound(preferences.collection_renamed, old_name, new_name)
         state = await _io_bound(pm.load_ui_state)
         updates = {key: new_name for key in UI_STATE_COLLECTION_KEYS if state.get(key) == old_name}
         if updates:

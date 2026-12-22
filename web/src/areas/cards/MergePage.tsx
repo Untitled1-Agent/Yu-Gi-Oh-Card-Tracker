@@ -12,7 +12,7 @@ import { type Once, useChange } from "../../data/change";
 import { collectionDeleted, deletingHere, deletionFailed, nameProblem } from "../../data/collectionNames";
 import { collectionName, useOpenCollection } from "../../data/openCollection";
 import { refresh } from "../../data/refresh";
-import { fileNow } from "../../data/renames";
+import { fileNow, renamesNow } from "../../data/renames";
 import { failedText, newKey, Tries } from "../../data/tries";
 import { sayIfSlow, sayWithUndo } from "../../data/undo";
 import { Button, ButtonLink } from "../../ui/Button";
@@ -129,17 +129,18 @@ function MergeForm({ files, start }: { files: string[]; start: string }) {
     refreshes: ["collections"],
     onSaved: (made, input) => {
       if (made) {
+        const since = renamesNow();
         const params = { path: { merge_id: made.merge_id } };
         const names = `${collectionName(input.first)} and ${collectionName(input.second)}`;
         const undo = async (headers: Once) => {
-          const wasOpen = deletingHere(fileNow(made.file));
+          const wasOpen = deletingHere(fileNow(made.file, since));
           try {
             await take(api.POST("/api/v1/collections/merges/{merge_id}/undo", { params, headers }));
           } catch (error) {
-            deletionFailed(client, fileNow(made.file), wasOpen);
+            deletionFailed(client, fileNow(made.file, since), wasOpen);
             throw error;
           }
-          const next = collectionDeleted(client, fileNow(made.file), wasOpen, true);
+          const next = collectionDeleted(client, fileNow(made.file, since), wasOpen, true);
           if (wasOpen && from !== "open") countFrom(from);
           else if (next) now = ` You are now in '${collectionName(next)}'.`;
         };

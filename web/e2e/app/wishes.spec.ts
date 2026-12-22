@@ -1,7 +1,7 @@
 import { expect, type Page } from "@playwright/test";
 
 import { test } from "../quiet";
-import { expectAccessible, isPhone, makeCollection, openSignedIn, ownCollection, ownPreferences } from "./helpers";
+import { expectAccessible, isPhone, makeCollection, onlyCollections, openSignedIn, ownCollection, ownPreferences } from "./helpers";
 
 const DRAGON = { card_id: 1024, set_code: "DS18-EN024", rarity: "Common", quantity: 2 };
 const cards = (page: Page) => page.locator("#content").getByRole("link");
@@ -63,7 +63,7 @@ test("the quick search shows what was searched and opened last, until it is clea
 test("all collections count together, and nothing can be changed there", async ({ page }) => {
   const first = await ownCollection(page, "Wishes", [DRAGON]);
   const second = await makeCollection(page, "Second", [{ ...DRAGON, quantity: 3 }]);
-  await page.route("**/api/v1/collections", (route) => route.fulfill({ json: { collections: [first, second] } })); // not those of the other tests
+  await onlyCollections(page, [first, second]); // not those of the other tests
   await openSignedIn(page, "/cards");
   await expect(page.locator(".tile .count")).toContainText("2");
   const chooser = page.locator(".chooser").getByRole("button");
@@ -143,7 +143,7 @@ test("from all collections the page of a card opens with the one that has it, an
   const other = { ...DRAGON, card_id: 1002 };
   const alpha = await ownCollection(page, "Alpha", [other]);
   const beta = await makeCollection(page, "Beta", [{ ...DRAGON, quantity: 5 }]);
-  await page.route("**/api/v1/collections", (route) => route.fulfill({ json: { collections: [alpha, beta] } }));
+  await onlyCollections(page, [alpha, beta]);
   await openSignedIn(page, `/cards/${DRAGON.card_id}`);
   await expect(page.getByRole("tab", { name: "My copies 0" })).toBeAttached(); // opened by itself it is about the open one
   await page.goto("/cards");
@@ -168,7 +168,7 @@ test("the window for a copy follows the page to the collection that has the card
   const alpha = await ownCollection(page, "Alpha", [{ ...DRAGON, card_id: 1002 }]);
   const beta = await makeCollection(page, "Beta", [{ ...DRAGON, quantity: 5 }]);
   await ownPreferences(page, { collection: alpha, owned_from: "all" });
-  await page.route("**/api/v1/collections", (route) => route.fulfill({ json: { collections: [alpha, beta] } }));
+  await onlyCollections(page, [alpha, beta]);
   await page.route(`**/collections/${encodeURIComponent(beta)}/compact*`, async (route) => {
     await new Promise((done) => setTimeout(done, 2000));
     await route.continue().catch(() => undefined);

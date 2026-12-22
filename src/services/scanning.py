@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from functools import lru_cache
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from src.core import config_manager
 from src.core import persistence as storage
@@ -49,6 +49,15 @@ scan_session = ScanSession(os.path.join(storage.DATA_DIR, "scans"), os.path.join
 
 def where_cards_go() -> preferences.Target:
     return preferences.where_cards_go(scan_session.state.settings.collection)
+
+
+def start_with(opened: Optional[str] = None) -> None:
+    """New cards stay with the collection that was open when scanning began, on the device that scans: ``opened``. Another
+    one that is opened later, here or on another device, does not move them."""
+    if scan_session.state.settings.collection is None and (to := opened or where_cards_go().collection):
+        with scan_session.lock:
+            if scan_session.state.settings.collection is None:
+                scan_session.update_settings({"collection": to})
 
 
 def _collection_renamed(old: str, new: str) -> None:

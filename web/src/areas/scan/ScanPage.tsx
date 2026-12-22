@@ -4,7 +4,9 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
 
 import { messageOf } from "../../api/errors";
+import { answerOffer, useDevice } from "../../data/device";
 import type { Library } from "../../data/library";
+import { collectionName, useOpenCollection } from "../../data/openCollection";
 import { type Item, itemsQuery, type ScanSession, sessionQuery, useEditionForAll, useUndoHere } from "../../data/scan";
 import { Button, ButtonLink } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
@@ -76,6 +78,9 @@ function Scan({ session, items }: { session: ScanSession; items: Item[] }) {
   const edition = useEditionForAll();
   const oneMore = (item: Item) => (isSameAgain(item) ? again : copy).run(item);
   const scanner = useScanner(video, oneMore);
+  const device = useDevice();
+  const { file: open } = useOpenCollection();
+  const offered = open && device?.offered === open && target.file && target.file !== open ? open : undefined;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const { settings, counts } = session;
 
@@ -101,6 +106,11 @@ function Scan({ session, items }: { session: ScanSession; items: Item[] }) {
           {/* Next to the picture until it is answered: it is about every card that follows. */}
           <div className="scan-edition">
             <NotSavedNote change={edition} />
+            {offered && (
+              <Note kind="warn" action={<span className="scan-choice"><Button small onClick={() => changeSettings({ collection: offered, defaults: { storage: null } })}>Change</Button><Button small onClick={answerOffer}>Keep</Button></span>}>
+                New cards still go to &apos;{target.name}&apos;. Change to &apos;{collectionName(offered)}&apos;?
+              </Note>
+            )}
             {counts.asks_edition > 0 && (
               <Note kind="warn" action={<span className="scan-choice"><Button small busy={edition.busy} onClick={() => edition.run(true)}>1st Edition</Button><Button small busy={edition.busy} onClick={() => edition.run(false)}>Unlimited</Button><Button small busy={edition.busy} onClick={() => edition.run("mixed")}>Mixed</Button></span>}>
                 <b>Which edition are these cards?</b>

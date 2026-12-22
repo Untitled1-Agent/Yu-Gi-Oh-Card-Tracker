@@ -1,8 +1,6 @@
 /** What the quick search shows before something is typed. Only in this browser, and gone when the session has ended. */
 
 const KEY = "openyugi-recent";
-/** The collection that this browser showed last, see `openCollection.ts`. */
-export const SHOWN = "openyugi-collection";
 const MOST = 5;
 
 export interface Recent {
@@ -44,6 +42,5 @@ export function rememberCard(id: number): void {
 export function forgetRecent(): void {
   try {
     localStorage.removeItem(KEY);
-    localStorage.removeItem(SHOWN);
   } catch {}
 }

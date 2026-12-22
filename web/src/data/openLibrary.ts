@@ -1,8 +1,9 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
 import { ApiError } from "../api/errors";
-import { type LibraryState, useLibrary } from "./catalog";
+import { collectionQuery, type LibraryState, useLibrary } from "./catalog";
+import { useDevice } from "./device";
 import type { Library } from "./library";
 import { collectionsQuery, type OpenCollection, type OwnedFrom, useOpenCollection } from "./openCollection";
 
@@ -35,9 +36,13 @@ const NONE: readonly string[] = [];
 function useShown(from: OwnedFrom): OpenLibrary {
   const client = useQueryClient();
   const chosen = useOpenCollection();
+  const device = useDevice();
   // One object while nothing changes, so that it can be compared.
   const file = from === "open" ? chosen.file : null;
   const files = from === "all" ? chosen.files : from === "none" ? NONE : undefined;
+  // Which one is open is certain only with the list of them. Its cards are asked for at the same time.
+  const early = chosen.files ? undefined : (device?.collection ?? undefined);
+  useQuery({ ...collectionQuery(early ?? ""), enabled: early !== undefined && from === "open", retry: false });
   const isKnown = from === "open" ? file !== undefined : files !== undefined;
   const state = useLibrary(from === "open" ? (file ?? undefined) : files);
   const gone = state.error instanceof ApiError && state.error.status === 404;

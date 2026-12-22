@@ -5,7 +5,7 @@ import pytest
 from src.api import common
 from src.core.models import Collection, StorageDefinition
 from src.core import persistence
-from src.services import scanning
+from src.services import preferences, scanning
 from src.services.preferences import where_cards_go
 from src.services.scan_filing import OpeningFiler
 from src.services.scan_into_opening import OpeningScanner, Place
@@ -490,3 +490,19 @@ def test_scans_of_an_opened_product_are_not_saved_as_others_while_it_is_open_whe
     assert not box.filer.step() and box.session.to_be_filed() == {"a"}
     with pytest.raises(SessionError, match="being put to the product"):
         box.saver.save("other.json")
+
+
+def test_new_cards_stay_where_they_began_whatever_is_opened_or_made_later(box, tmp_path, monkeypatch):
+    monkeypatch.setattr(persistence, "DATA_DIR", str(tmp_path / "new"))
+    monkeypatch.setattr(preferences, "_files", box.store.list_collections)
+    box.session.update_settings({"collection": None})
+    box.running_box()
+    box.desk.scan(tde("a", 1))  # nobody chose, and there is one collection
+    assert box.session.state.settings.collection == "main.json"
+    for name in ("Binder", "other"):  # the first comes before it by name
+        box.store.save_collection(Collection(name=name), f"{name}.json")
+    preferences.update_preferences({"collection": "other.json"})  # a second device opens another one
+    box.desk.scan(tde("b", 2))
+    inside = {file: sum(entry.quantity for card in box.store.load_collection(file).cards for variant in card.variants for entry in variant.entries)
+              for file in box.store.list_collections()}
+    assert inside == {"main.json": 2, "Binder.json": 0, "other.json": 0}

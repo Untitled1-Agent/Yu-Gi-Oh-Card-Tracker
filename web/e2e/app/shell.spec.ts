@@ -1,7 +1,7 @@
 import { expect } from "@playwright/test";
 
 import { test } from "../quiet";
-import { expectAccessible, expectNoSidewaysScroll, isPhone, makeCollection, openSignedIn, ownCollection } from "./helpers";
+import { expectAccessible, expectNoSidewaysScroll, isPhone, makeCollection, onlyCollections, openSignedIn, ownCollection } from "./helpers";
 
 const PLACES = [
   ["/", "Home"], ["/cards", "Collection"], ["/storage", "Storage"], ["/sealed", "Sealed"], ["/sets", "Sets"],
@@ -147,7 +147,7 @@ test("on a phone the title stands once, in the bar, and a page below the menu ha
 test("an old bookmark of a storage opens its collection, storage and place", async ({ page }) => {
   const other = await makeCollection(page, "Bookmarked");
   const last = await ownCollection(page, "Opened last");
-  await page.route("**/api/v1/collections", (route) => route.fulfill({ json: { collections: [last, other] } }));
+  await onlyCollections(page, [last, other]);
   await openSignedIn(page, `/storage?location=Blue%20Binder&position=P3-S5&collection=${encodeURIComponent(other)}`);
   await expect(page).toHaveURL(/\/storage\/Blue%20Binder\?at=P3-S5$/);
   await page.goto("/cards");

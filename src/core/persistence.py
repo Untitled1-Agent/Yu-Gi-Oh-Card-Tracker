@@ -313,7 +313,7 @@ class PersistenceManager:
         # changed without re-reading the old file.
         self._collection_snapshots: dict = {}
         self.rename_listeners: list = []  # called with (old, new) file name
-        self.delete_listeners: list = []  # called with the file name and the history group of the deletion
+        self.delete_listeners: list = []  # called with the file name, the history group of the deletion, and the merged file that has its copies now, if there is one
         self.merge_listeners: list = []  # called with (merged file, the files it was made of, whether that was undone)
         self.back_listeners: list = []  # a deleted one was brought back: (its name then, its name now, history group of the deletion)
 
@@ -640,7 +640,7 @@ class PersistenceManager:
             self._remember_collection_snapshot(filepath, None)
             audit_snapshots.record_collection_change(filename, before, None, {"merged_into": into.file} if into else None)
             self._merges("deleted", filename, into, change)
-            self._tell(self.delete_listeners, filename, change)  # first: whoever hears the news asks which one is open now
+            self._tell(self.delete_listeners, filename, change, into.file if into else None)  # first: whoever hears the news asks which one is open now
             live.publish(f"collection:{filename}", "removed", {"file": filename})
 
     def holds(self, filename: str, text: str) -> bool:

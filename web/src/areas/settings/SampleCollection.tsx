@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import { fileNow } from "../../data/renames";
+import { useFileNow } from "../../data/renames";
 import { collectionName, isSample, useOpenCollection } from "../../data/openCollection";
 import { Button } from "../../ui/Button";
 import { DeleteCollection } from "../../ui/DeleteCollection";
@@ -11,6 +11,7 @@ import { SampleButton } from "../../ui/SampleButton";
 export function SampleCollection() {
   const { files } = useOpenCollection();
   const [leaving, setLeaving] = useState<string>();
+  const leavingNow = useFileNow(leaving ?? "");
   const samples = files?.filter(isSample) ?? [];
   return (
     <section aria-labelledby="settings-sample">
@@ -24,7 +25,7 @@ export function SampleCollection() {
         </List>
       )}
       <SampleButton />
-      {leaving !== undefined && <DeleteCollection file={fileNow(leaving)} was={leaving} onClose={() => setLeaving(undefined)} />}
+      {leaving !== undefined && <DeleteCollection file={leavingNow} was={leaving} onClose={() => setLeaving(undefined)} />}
     </section>
   );
 }

@@ -89,7 +89,7 @@ class CollectionTotals:
     def _all(self) -> Dict[str, Dict[str, Dict[str, Any]]]:
         return self._document()["collections"]
 
-    def close(self, name: str, change: Optional[str] = None) -> None:
+    def close(self, name: str, change: Optional[str] = None, _into: Optional[str] = None) -> None:
         """The collection was deleted. Its totals stay, but no longer under its name."""
         with lock_for(self.path):
             document = self._document()

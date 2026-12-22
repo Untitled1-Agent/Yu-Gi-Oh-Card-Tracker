@@ -1,10 +1,10 @@
 import type { QueryClient } from "@tanstack/react-query";
 
 import { collectionName, collectionsQuery, lastShown, openNow, told } from "./openCollection";
-import { preferencesQuery } from "./preferences";
 import { say } from "../ui/say";
+import { deletedHere, renamedHere } from "./device";
 import { fileRenamed } from "./renames";
-import { byName, without } from "./whichOpen";
+import { byName } from "./whichOpen";
 
 /** What belongs to a collection and is loaded somewhere: it goes along with a new name, a deletion and its Undo. */
 export const OF_A_COLLECTION = ["collections", "images", "purchases", "decks", "sealed", "imports"] as const;
@@ -42,15 +42,11 @@ export function setCollections(client: QueryClient, change: (files: string[]) =>
   client.setQueryData(collectionsQuery.queryKey, (files) => files && change(files).toSorted(byName));
 }
 
-/** After a rename, from here or elsewhere. Whoever has it open goes on under the new name. The list and the choice change
- * together: with only one of them new, another collection would be open for a moment. */
+/** After a rename, from here or elsewhere. Whoever has it open goes on under the new name. */
 export function collectionRenamed(client: QueryClient, from: string, to: string): void {
-  const now = (file: string) => (file === from ? to : file);
-  fileRenamed(from, to);
-  client.setQueryData(preferencesQuery.queryKey, (old) => old && {
-    ...old, ...(old.collection && { collection: now(old.collection) }), ...(old.former_collections && { former_collections: old.former_collections.map(now) }),
-  });
+  fileRenamed(from, to); // first: with it, the open one is found in the old list and in the new one
   setCollections(client, (files) => [...files.filter((file) => file !== from && file !== to), to]);
+  renamedHere(from, to);
 }
 
 /** "'Main' was deleted. You are now in 'Trades'." `next`: undefined if none is on the page. */
@@ -66,11 +62,10 @@ export function deletingHere(file: string): boolean {
   return true;
 }
 
-/** After it. The same one opens as on every other device; the answer is that one, or undefined if `wasOpen` is false.
+/** After it. The one before opens; the answer is that one, or undefined if `wasOpen` is false.
  * `isBefore`: it was a merge that was undone, so going back is what was asked for, and new cards go there too. */
 export function collectionDeleted(client: QueryClient, gone: string, wasOpen: boolean, isBefore = false): string | null | undefined {
-  const files = client.getQueryData(collectionsQuery.queryKey) ?? [];
-  client.setQueryData(preferencesQuery.queryKey, (old) => old && { ...old, ...without(old, gone, files, gone), ...(isBefore && { replaced_collection: null }) });
+  deletedHere(gone, isBefore);
   setCollections(client, (known) => known.filter((file) => file !== gone));
   return wasOpen ? (openNow(client) ?? null) : undefined;
 }

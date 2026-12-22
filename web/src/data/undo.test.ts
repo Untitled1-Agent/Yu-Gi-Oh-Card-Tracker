@@ -138,6 +138,10 @@ test("a change can be undone after its collection got another name", async () =>
   rememberDone(client, ["old.json#3"]);
   undoLast();
   await vi.waitFor(() => expect(undone.at(-1)).toBe("old.json#3"));
+  fileRenamed("old.json", "gone on.json");
+  rememberDone(client, ["old.json#4"]); // another collection that was made with the old name
+  undoLast();
+  await vi.waitFor(() => expect(undone.at(-1)).toBe("old.json#4"));
 });
 
 test("the Undo of a deck says what it took back, and can be undone", async () => {

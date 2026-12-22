@@ -1,6 +1,6 @@
 import { expect, type Page } from "@playwright/test";
 
-import { change, expectAccessible, expectNoSidewaysScroll, isPhone, later, openSignedIn, ownPreferences, signIn } from "../app/helpers";
+import { change, expectAccessible, expectNoSidewaysScroll, isPhone, later, onlyCollections, openSignedIn, ownPreferences, signIn } from "../app/helpers";
 import { test } from "../quiet";
 
 declare const process: { env: Record<string, string | undefined> }; // no Node types are installed
@@ -412,7 +412,7 @@ test("a sample collection is made, shown, deleted, and comes back with Undo", as
 
 test("without a collection, the page of the cards offers sample cards", async ({ page }) => {
   await ownPreferences(page, {});
-  await page.route("**/api/v1/collections", (route) => (route.request().method() === "GET" ? route.fulfill({ json: { collections: [] } }) : route.fallback()));
+  await onlyCollections(page, []);
   await page.route("**/api/v1/collections/sample", (route) => route.fulfill({ status: 409, json: { detail: "The card database is not loaded yet.", code: "no_card_database" } }));
   await openSignedIn(page, "/cards");
   await expect(page.getByText("No collection yet", { exact: true }).last()).toBeVisible();

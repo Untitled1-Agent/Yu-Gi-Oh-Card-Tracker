@@ -1,6 +1,6 @@
 import { expect, type Locator, type Page } from "@playwright/test";
 
-import { change, makeCollection, openSignedIn } from "../app/helpers";
+import { change, expectAccessible, makeCollection, openSignedIn } from "../app/helpers";
 import { addScan } from "../card/helpers";
 import { entriesOf, line, ownName, record } from "../money/helpers";
 import { test } from "../quiet";
@@ -204,4 +204,91 @@ test("a scan is moved to the copy of the collection it was chosen from", async (
   const sent = page.waitForRequest((request) => request.method() === "PUT" && request.url().includes("/link"));
   await viewer.getByRole("button", { name: "Move the scan" }).click();
   expect((await sent).postDataJSON()).toMatchObject({ file: here });
+});
+
+/** Closes the page, and opens it again on the same device after `meanwhile`. */
+async function closedWhile(page: Page, meanwhile: (other: Page) => Promise<void>): Promise<Page> {
+  const context = page.context();
+  await page.close();
+  const again = await context.newPage();
+  await meanwhile(again);
+  await again.goto("/cards");
+  return again;
+}
+const rename = (page: Page, file: string, name: string) => change(page, "POST", `${pathOf(file)}/rename`, { new_name: name });
+const toast = (page: Page, text: string) => page.locator(".toast", { hasText: text });
+
+test("each device keeps its own collection, also after loading again; a new one starts with the last choice", async ({ page, browser }) => {
+  const { here, there } = await two(page);
+  await openSignedIn(page, "/cards");
+  await expect(open(page)).toHaveText(nameOf(here));
+  const context = await browser.newContext({ baseURL: test.info().project.use.baseURL! });
+  const other = await context.newPage();
+  await openSignedIn(other, "/cards");
+  await expect(open(other)).toHaveText(nameOf(here));
+  await other.locator(".chooser button").click();
+  await other.getByRole("menu").getByText(nameOf(there), { exact: true }).click();
+  await expect(open(other)).toHaveText(nameOf(there));
+  await expect.poll(async () => ((await (await page.request.get("/api/v1/preferences")).json()) as { collection: string }).collection).toBe(there);
+  await page.reload();
+  await expect(open(page)).toHaveText(nameOf(here));
+  await page.waitForTimeout(500);
+  await expect(open(page)).toHaveText(nameOf(here));
+  await other.reload();
+  await expect(open(other)).toHaveText(nameOf(there));
+  await context.close();
+});
+
+test("a closed device goes on under the new name, and not in a new collection with the old one", async ({ page }) => {
+  const { here } = await two(page);
+  await openSignedIn(page, "/cards");
+  await expect(open(page)).toHaveText(nameOf(here));
+  const [second, third] = [`${nameOf(here)} second`, `${nameOf(here)} third`];
+  const again = await closedWhile(page, async (other) => {
+    await rename(other, here, second);
+    await change(other, "POST", "/collections", { name: nameOf(here) });
+    await rename(other, `${second}.json`, third);
+  });
+  await expect(open(again)).toHaveText(third);
+  await expect(toast(again, "You are now in")).toBeHidden();
+});
+
+test("a device that was closed while its collection was deleted and made again says so, and is not in the new one", async ({ page }) => {
+  const { here, there } = await two(page);
+  await openSignedIn(page, "/cards");
+  await expect(open(page)).toHaveText(nameOf(here));
+  await page.locator(".chooser button").click();
+  await page.getByRole("menu").getByText(nameOf(there), { exact: true }).click();
+  await expect(open(page)).toHaveText(nameOf(there));
+  await page.locator(".chooser button").click();
+  await page.getByRole("menu").getByText(nameOf(here), { exact: true }).click();
+  await expect(open(page)).toHaveText(nameOf(here));
+  const again = await closedWhile(page, async (other) => {
+    await change(other, "DELETE", pathOf(here), undefined);
+    await change(other, "POST", "/collections", { name: nameOf(here) });
+  });
+  await expect(toast(again, `'${nameOf(here)}' was deleted. You are now in '${nameOf(there)}'.`)).toBeVisible();
+  await expect(open(again)).toHaveText(nameOf(there));
+});
+
+test("a device that was away for too long asks which collection it is", async ({ page }) => {
+  const { here, there } = await two(page);
+  await openSignedIn(page, "/cards");
+  await expect(open(page)).toHaveText(nameOf(here));
+  await page.evaluate(() => {
+    const kept = JSON.parse(localStorage.getItem("openyugi-collection")!) as object;
+    localStorage.setItem("openyugi-collection", JSON.stringify({ ...kept, list: "of another folder" }));
+  });
+  await page.reload();
+  const asks = page.getByRole("dialog", { name: "Which collection do you want to open?" });
+  await expect(asks).toBeVisible();
+  await expectAccessible(page);
+  await page.keyboard.press("Escape");
+  await expect(asks).toBeVisible();
+  await asks.getByRole("button", { name: nameOf(there), exact: true }).click();
+  await expect(asks).toBeHidden();
+  await expect(open(page)).toHaveText(nameOf(there));
+  await page.reload();
+  await expect(open(page)).toHaveText(nameOf(there));
+  await expect(asks).toBeHidden();
 });

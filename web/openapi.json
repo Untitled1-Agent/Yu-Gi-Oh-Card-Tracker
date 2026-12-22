@@ -3853,6 +3853,7 @@
           "collections"
         ],
         "summary": "List Collections",
+        "description": "All collections, and what became of those that were renamed, merged or deleted.",
         "operationId": "list_collections_api_v1_collections_get",
         "security": [
           {
@@ -37615,13 +37616,86 @@
             },
             "type": "array",
             "title": "Collections"
+          },
+          "moves": {
+            "$ref": "#/components/schemas/CollectionMoves"
           }
         },
         "type": "object",
         "required": [
-          "collections"
+          "collections",
+          "moves"
         ],
         "title": "CollectionListResponse"
+      },
+      "CollectionMove": {
+        "properties": {
+          "number": {
+            "type": "integer",
+            "title": "Number"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "renamed",
+              "merged",
+              "deleted",
+              "back"
+            ],
+            "title": "Kind",
+            "description": "merged: it was deleted, and its copies are in `to`. back: a deleted one was brought back, as `to`"
+          },
+          "file": {
+            "type": "string",
+            "title": "File",
+            "description": "Its file name until then"
+          },
+          "to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "To"
+          }
+        },
+        "type": "object",
+        "required": [
+          "number",
+          "kind",
+          "file"
+        ],
+        "title": "CollectionMove"
+      },
+      "CollectionMoves": {
+        "properties": {
+          "list": {
+            "type": "string",
+            "title": "List"
+          },
+          "last": {
+            "type": "integer",
+            "title": "Last"
+          },
+          "moves": {
+            "items": {
+              "$ref": "#/components/schemas/CollectionMove"
+            },
+            "type": "array",
+            "title": "Moves"
+          }
+        },
+        "type": "object",
+        "required": [
+          "list",
+          "last",
+          "moves"
+        ],
+        "title": "CollectionMoves",
+        "description": "The latest ones, oldest first. A client that keeps the name of a collection applies those after the `last` it has\nseen, in order. If the next one is missing, or `list` is another one, it cannot know and has to ask."
       },
       "CollectionRenameRequest": {
         "properties": {
@@ -64451,6 +64525,19 @@
             ],
             "title": "Collection"
           },
+          "open_collection": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Open Collection",
+            "description": "The collection open on this device. Taken as `collection` if none was chosen yet; from then on only a choice changes it"
+          },
           "defaults": {
             "anyOf": [
               {
@@ -64774,7 +64861,7 @@
               }
             ],
             "title": "Collection",
-            "description": "Chosen for scanned cards; null: they go to the open one, see `target`"
+            "description": "Where scanned cards go. null: no card was scanned yet and nobody chose, see `target`"
           },
           "defaults": {
             "$ref": "#/components/schemas/ScanDefaults"

@@ -5,7 +5,7 @@ import { api, take } from "../api/client";
 import { ApiError } from "../api/errors";
 import type { components } from "../api/schema";
 import { sessionExpired } from "./session";
-import { choosing, page } from "./whichOpen";
+import { chooseHere } from "./device";
 
 export type Preferences = components["schemas"]["Preferences"];
 
@@ -22,8 +22,7 @@ export const preferencesQuery = queryOptions({
     asking++;
     try {
       const stored = await take(api.GET("/api/v1/preferences", { signal }));
-      const files = client.getQueryData<string[]>(LIST);
-      const now = [savedMeanwhile, unsaved].reduce<Preferences>((old, changes) => (changes ? changed(old, changes, files) : old), stored);
+      const now = [savedMeanwhile, unsaved].reduce<Preferences>((old, changes) => (changes ? merged(old, changes) : old), stored);
       void send(client);
       return now;
     } finally {
@@ -48,12 +47,6 @@ const merged = (old: Preferences, changes: Preferences): Preferences => ({
   new_copies: { ...old.new_copies, ...changes.new_copies },
   choices: { ...old.choices, ...changes.choices },
 });
-
-/** With what the server keeps about the collections that were open before. */
-function changed(old: Preferences, changes: Preferences, files: readonly string[] | undefined): Preferences {
-  const next = merged(old, changes);
-  return changes.collection && changes.collection !== old.collection ? { ...next, ...choosing(old, changes.collection, files) } : changes.collection ? { ...next, replaced_collection: null } : next;
-}
 
 /** One after the other, so the last choice wins. What is lost on the way goes along with the next one. */
 async function send(client: QueryClient): Promise<void> {
@@ -82,8 +75,8 @@ export const withStorage = (before: Preferences | undefined, storage: string): s
 
 /** Remembers a choice: `rememberChoice(client, { cards: { owned: true } })`. Shown at once. */
 export function rememberChoice(client: QueryClient, changes: Preferences): void {
-  if (changes.collection) page.chosen = changes.collection;
-  client.setQueryData(preferencesQuery.queryKey, (old) => old && changed(old, changes, client.getQueryData<string[]>(LIST)));
+  if (changes.collection) chooseHere(changes.collection, client.getQueryData<string[]>(LIST), client.getQueryData(preferencesQuery.queryKey));
+  client.setQueryData(preferencesQuery.queryKey, (old) => old && merged(old, changes));
   unsaved = unsaved ? merged(unsaved, changes) : changes;
   void send(client);
 }

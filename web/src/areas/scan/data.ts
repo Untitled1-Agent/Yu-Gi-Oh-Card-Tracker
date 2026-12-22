@@ -5,6 +5,7 @@ import { api, take } from "../../api/client";
 import { ApiError, messageOf } from "../../api/errors";
 import type { components } from "../../api/schema";
 import { useChange } from "../../data/change";
+import { answerOffer } from "../../data/device";
 import { groupOf, type Library, printingPrice } from "../../data/library";
 import type { PriceValue } from "../../data/money";
 import { collectionName } from "../../data/openCollection";
@@ -45,6 +46,7 @@ export async function placeOfNewCard(client: QueryClient): Promise<NewPlace | un
 export function useSettings(): (change: SettingsChange) => void {
   const client = useQueryClient();
   return (change) => {
+    if (change.collection) answerOffer();
     const key = sessionQuery.queryKey;
     void client.cancelQueries({ queryKey: key });
     const save = {};
@@ -71,7 +73,7 @@ export function useSettings(): (change: SettingsChange) => void {
 }
 
 export function changed(settings: Settings, { defaults, same_for_all, auto_slot, ...plain }: SettingsChange): Settings {
-  const given = Object.fromEntries(Object.entries(plain).filter(([name, value]) => value !== undefined && (value !== null || name === "collection")));
+  const given = Object.fromEntries(Object.entries(plain).filter(([name, value]) => name !== "open_collection" && value !== undefined && (value !== null || name === "collection")));
   return {
     ...settings,
     ...given,

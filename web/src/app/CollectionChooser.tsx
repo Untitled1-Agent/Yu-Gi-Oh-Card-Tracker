@@ -3,8 +3,10 @@ import { useSearchParams } from "react-router";
 
 import { type CollectionTask, collectionWindows as windows } from "../areas/cards";
 import { goneText } from "../data/collectionNames";
+import { useDevice } from "../data/device";
 import { collectionName, type OwnedFrom, useCollectionGone, useOpenCollection } from "../data/openCollection";
-import { Waiting } from "../ui/Dialog";
+import { Button } from "../ui/Button";
+import { Dialog, Waiting } from "../ui/Dialog";
 import { MenuButton, type MenuEntry } from "../ui/Menu";
 import { say } from "../ui/say";
 
@@ -28,6 +30,16 @@ function useCollectionInAddress(files: string[] | undefined, choose: (file: stri
   }, [wanted, known]);
 }
 
+/** This device was away for so long that nobody knows what became of its collection. There is no going on without an answer. */
+function WhichOne({ files, choose }: { files: string[]; choose: (file: string) => void }) {
+  return (
+    <Dialog open onClose={() => undefined} title="Which collection do you want to open?">
+      <p>Collections were renamed or deleted while this device was away.</p>
+      <div className="actions">{files.map((one) => <Button key={one} onClick={() => choose(one)}>{collectionName(one)}</Button>)}</div>
+    </Dialog>
+  );
+}
+
 /** Which collection is open, for every page. */
 export function CollectionChooser({ path }: { path: string }) {
   const { file, files, from, choose, countFrom } = useOpenCollection();
@@ -39,6 +51,7 @@ export function CollectionChooser({ path }: { path: string }) {
   const isCard = path.startsWith("/cards/"); // its copies can be changed, so it is about one collection
   const now = !isCard && from !== "open" && others.includes(from) ? from : "open";
   useCollectionGone((gone, next, isDeleted) => say(goneText(gone, now === "open" ? next : undefined, isDeleted ? undefined : "is not there any more")));
+  const { asks } = useDevice() ?? {};
   if (file === undefined || !files) return null;
   const close = () => setTask(undefined);
   const name = now === "open" ? (file ? collectionName(file) : "No collection yet") : WORDS[now];
@@ -73,6 +86,7 @@ export function CollectionChooser({ path }: { path: string }) {
       <MenuButton label={`Collection: ${name}`} entries={entries}>
         <span className="chooser-name">{name}</span>
       </MenuButton>
+      {asks && files.length > 0 && <WhichOne files={files} choose={choose} />}
       {task && (parts ? <parts.CollectionWindow task={task} file={file} onClose={close} /> : <Waiting title="Collection" failed={failed} onClose={close} />)}
     </div>
   );

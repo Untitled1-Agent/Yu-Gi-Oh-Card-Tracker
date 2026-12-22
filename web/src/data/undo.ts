@@ -10,7 +10,7 @@ import { addUndo, forgetUndo } from "./lastUndo";
 import { collectionName, collectionsQuery, openNow } from "./openCollection";
 import { preferencesQuery } from "./preferences";
 import { refresh } from "./refresh";
-import { nameNow } from "./renames";
+import { nameNow, renamesNow } from "./renames";
 import { failedText, newKey, Tries } from "./tries";
 
 /** For changes that often come one after the other. While the message of the last one is open, they share it and its Undo. */
@@ -27,6 +27,8 @@ interface Said {
   message: number;
   count: number;
   changes: string[];
+  /** When they had these names, see `renamesNow`. */
+  since: number;
   /** What Ctrl+Z has for each of them. */
   steps: (() => void)[];
   /** Takes back all of them. */
@@ -55,7 +57,7 @@ export function sayDone(client: QueryClient, text: string, change: Done | undefi
   const before = same && shared.get(same.kind);
   const open = before && isOpen(before.message) ? before : undefined;
   const count = (open?.count ?? 0) + (same?.count ?? 0);
-  const changes = [...(open?.changes ?? []), ...ids];
+  const changes = [...(open?.changes.map((id) => nameNow(id, open.since)) ?? []), ...ids];
   const textOfAll = open && same ? same.all(count) : text;
   const step = () => (isOpen(said.message) ? said.undo() : alone());
   const steps = [...(open?.steps ?? []), step];
@@ -65,7 +67,7 @@ export function sayDone(client: QueryClient, text: string, change: Done | undefi
     closeMessage(said.message);
   });
   if (open) sayInstead(open.message, textOfAll, undo);
-  const said = Object.assign(open ?? { message: say(text, { undo }) }, { count, changes, steps, undo });
+  const said = Object.assign(open ?? { message: say(text, { undo }) }, { count, changes, since: renamesNow(), steps, undo });
   addUndo(step);
   if (same) shared.set(same.kind, said);
 }
@@ -84,10 +86,10 @@ export function rememberDone(client: QueryClient, changes: readonly string[], te
 const sayUndone = (text?: string, where = "") => say(`Undone${where}${text ? `: ${text}` : ""}`, { brief: true });
 
 /** " in Beta", if the page shows another collection than the one of these changes, or all of them. */
-function whereOf(client: QueryClient, changes: readonly string[]): string {
+function whereOf(client: QueryClient, changes: readonly string[], since: number): string {
   const files = client.getQueryData(collectionsQuery.queryKey);
   const chosen = client.getQueryData(preferencesQuery.queryKey);
-  const id = nameNow(changes.at(-1) ?? "");
+  const id = nameNow(changes.at(-1) ?? "", since);
   const file = id.slice(0, Math.max(0, id.lastIndexOf("#")));
   if (!file || !files || files.length < 2 || !files.includes(file)) return "";
   return chosen?.owned_from === "all" || openNow(client) !== file ? ` in ${collectionName(file)}` : "";
@@ -126,7 +128,7 @@ export function sayWithUndo(client: QueryClient, text: string, refreshes: readon
  * says where. `kept`: how many cards stayed as they are, because they were
  * changed since. `back`: what the server calls the Undo, if it can be undone itself.
  */
-async function takeBack(id: string, headers: Once): Promise<{ kept: number; back?: string | undefined }> {
+async function takeBack(id: string, since: number, headers: Once): Promise<{ kept: number; back?: string | undefined }> {
   const [kind, language, merge] = id.split(":");
   if (kind === "merge") {
     return { kept: (await take(api.POST("/api/v1/db/duplicates/undo", { body: { merge_id: merge!, language: language! }, headers }))).kept.length };
@@ -136,7 +138,7 @@ async function takeBack(id: string, headers: Once): Promise<{ kept: number; back
     await take(api.POST("/api/v1/db/edits/{edit_id}/undo", { params: { path: { edit_id: id } }, headers }));
     return { kept: 0 };
   }
-  const done = await take(api.POST("/api/v1/undo", { body: { operation_id: nameNow(id) }, headers }));
+  const done = await take(api.POST("/api/v1/undo", { body: { operation_id: nameNow(id, since) }, headers }));
   done?.warnings?.forEach((warning) => say(warning, { stays: true })); // what did not come back with it
   return { kept: 0, back: done?.operation_id ?? undefined };
 }
@@ -205,6 +207,7 @@ export const takeBackNow = (client: QueryClient, changes: readonly string[]): Pr
 function undoing(client: QueryClient, changes: readonly string[], text?: string, onStart?: () => void, isPart = false): () => Promise<boolean> {
   const tries = new Tries<string>();
   const waiting = [...changes];
+  const since = renamesNow();
   let running = false;
   let kept = 0;
   let back: string | undefined;
@@ -222,7 +225,7 @@ function undoing(client: QueryClient, changes: readonly string[], text?: string,
       const [only] = changes;
       if (kept > 0) say(`Undone, except ${counted(kept, "card")} changed since`);
       else if (text && changes.length === 1 && isOfDecks(only!)) sayTakenBack(client, text, back, () => sayDone(client, text, { undo_id: only! }));
-      else if (!isPart) sayUndone(text, whereOf(client, changes));
+      else if (!isPart) sayUndone(text, whereOf(client, changes, since));
       if (isPart) await refresh(client, ["collections"]);
       return true;
     } finally {
@@ -235,7 +238,7 @@ function undoing(client: QueryClient, changes: readonly string[], text?: string,
   const undoOne = async (id: string): Promise<boolean> => {
     const attempt = tries.attempt(id, undefined);
     try {
-      const done = await takeBack(id, { "Idempotency-Key": attempt.key });
+      const done = await takeBack(id, since, { "Idempotency-Key": attempt.key });
       kept += done.kept;
       back = done.back;
     } catch (error) {

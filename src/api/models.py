@@ -96,8 +96,25 @@ class MutationResponse(BaseModel):
     collection: Collection
 
 
+class CollectionMove(BaseModel):
+    number: int
+    kind: Literal["renamed", "merged", "deleted", "back"] = Field(..., description="merged: it was deleted, and its copies are in `to`. back: a deleted one was brought back, as `to`")
+    file: str = Field(..., description="Its file name until then")
+    to: Optional[str] = None
+
+
+class CollectionMoves(BaseModel):
+    """The latest ones, oldest first. A client that keeps the name of a collection applies those after the `last` it has
+    seen, in order. If the next one is missing, or `list` is another one, it cannot know and has to ask."""
+
+    list: str
+    last: int
+    moves: List[CollectionMove]
+
+
 class CollectionListResponse(BaseModel):
     collections: List[str]
+    moves: CollectionMoves
 
 
 class CardsListResponse(BaseModel):

@@ -191,6 +191,8 @@ class OpeningFiler:
                 self._looked.pop(gone, None)
                 self._closed.pop(gone, None)
             with acting_as(Actor("system", "Scanner", source="scan")):
+                if self.session.state.settings.collection is None:  # from now on only a choice changes where they go
+                    self.session.update_settings({"collection": situation[-1]})
                 changed = self._look(items[0], situation)
             if len(items) == 1 or changed:
                 live.publish("scan", "products.changed", {})

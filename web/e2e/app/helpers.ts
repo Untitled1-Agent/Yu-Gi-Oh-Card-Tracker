@@ -44,6 +44,27 @@ export async function ownCollection(page: Page, name: string, copies: TestCopy[]
   return file;
 }
 
+/** Collections that a page sees; not those of the other tests. */
+export async function onlyCollections(page: Page, files: string[] | (() => string[] | undefined)): Promise<void> {
+  await page.route("**/api/v1/collections", async (route) => {
+    const seen = typeof files === "function" ? files() : files;
+    if (!seen || route.request().method() !== "GET") return route.fallback();
+    await route.fulfill({ json: { ...((await (await route.fetch()).json()) as object), collections: seen } });
+  });
+}
+
+let started = 0;
+/** At the next load this browser has nothing open yet, and starts with the choice of the server. */
+export async function asNewDevice(page: Page): Promise<void> {
+  await page.context().addInitScript((once) => {
+    try {
+      if (localStorage.getItem(once)) return;
+      localStorage.setItem(once, "done");
+      localStorage.removeItem("openyugi-collection");
+    } catch {} // a page without an address
+  }, `test-new-device-${started++}`);
+}
+
 let made = 0;
 export async function makeCollection(page: Page, name: string, copies: TestCopy[] = [], storages: string[] = []): Promise<string> {
   await signIn(page);
@@ -62,6 +83,7 @@ export async function change(page: Page, method: string, path: string, data: unk
 }
 
 export async function ownPreferences(page: Page, start: Record<string, unknown>): Promise<void> {
+  await asNewDevice(page);
   const stored: Record<string, unknown> = { cards: {}, new_copies: {}, ...start };
   await page.context().route("**/api/v1/preferences", async (route) => {
     const changes = (route.request().method() === "PATCH" ? route.request().postDataJSON() : {}) as Record<string, unknown>;

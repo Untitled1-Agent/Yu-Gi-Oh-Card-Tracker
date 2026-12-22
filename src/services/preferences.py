@@ -1,10 +1,14 @@
-"""The owner's last choices (``data/preferences.json``), the same in every browser."""
+"""The owner's last choices (``data/preferences.json``), the same in every browser.
+
+Which collection is open is the exception: every browser keeps its own. The one stored here is where a browser starts
+that has none yet, and what an assistant or an old client means that names none."""
 
 from __future__ import annotations
 
 import json
 import logging
 import os
+import uuid
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from src.core import live
@@ -15,6 +19,8 @@ from src.core.persistence import collection_order, collections_in, persistence
 logger = logging.getLogger(__name__)
 MOST_CHOICES = 200
 MOST_FORMER = 20
+MOST_MOVES = 500
+MOVES = "collection_moves"
 OLDER = "older_pages"  # marks that the choices of the pages before the web app were taken over
 
 
@@ -40,9 +46,9 @@ def load_preferences() -> Dict[str, Any]:
 
 
 def open_collection(stored: Dict[str, Any], files: List[str]) -> Optional[str]:
-    """Which collection is open: the one chosen last; if it is gone the last one that was open before it, and otherwise the
-    first by name. The web app finds the same one (``openFile`` in ``web/src/data/whichOpen.ts``)."""
-    return next((name for name in (stored.get("collection"), *_former(stored)) if name in files), files[0] if files else None)
+    """The one chosen last; if it is gone the last one that was open before it. If nothing says it, only a single one is
+    taken. Never the first of several: another one could come before it tomorrow."""
+    return next((name for name in (stored.get("collection"), *_former(stored)) if name in files), files[0] if len(files) == 1 else None)
 
 
 def _former(stored: Dict[str, Any]) -> List[str]:
@@ -51,7 +57,7 @@ def _former(stored: Dict[str, Any]) -> List[str]:
 
 
 class Target(NamedTuple):
-    """Where new cards go. Neither: there is no collection."""
+    """Where new cards go. Neither: there is no collection, or there are several and nobody ever chose one."""
 
     collection: Optional[str]
     gone: Optional[str] = None  # they were to go there, and it is not there any more: a person has to choose
@@ -77,23 +83,52 @@ def merge_undone(merged: str, _sources: List[str], undone: bool) -> None:
             _store({**stored, "replaced_collection": None})
 
 
+def moves(stored: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """What became of collections, numbered. A browser follows what happened since it asked last, also if it was closed
+    meanwhile and there is another collection with the old name now. ``list``: another data folder counts anew."""
+    kept = (load_preferences() if stored is None else stored).get(MOVES)
+    if isinstance(kept, dict) and isinstance(kept.get("last"), int) and isinstance(kept.get("moves"), list) and isinstance(kept.get("list"), str):
+        return kept
+    return {"list": "", "last": 0, "moves": []}
+
+
+def _moved(stored: Dict[str, Any], kind: str, file: str, to: Optional[str] = None) -> Dict[str, Any]:
+    kept = moves(stored)
+    move = {"number": kept["last"] + 1, "kind": kind, "file": file, "to": to}
+    return {**stored, MOVES: {"list": kept["list"] or uuid.uuid4().hex, "last": move["number"], "moves": [*kept["moves"], move][-MOST_MOVES:]}}
+
+
 def collection_renamed(old: str, new: str) -> None:
     """A collection stays open, or stays the one that was open before, under its new file name."""
+    if old == new:
+        return
     with lock_for(preferences_path()):
         stored = load_preferences()
-        former = [new if name == old else name for name in _former(stored)]
-        if stored.get("collection") == old or former != _former(stored):
-            _store({**stored, "collection": new if stored.get("collection") == old else stored.get("collection"), "former_collections": former})
+        now = {"collection": new if stored.get("collection") == old else stored.get("collection"),
+               "former_collections": [new if name == old else name for name in _former(stored)]}
+        _store(_moved({**stored, **now}, "renamed", old, new))
 
 
-def collection_deleted(gone: str, _change: Any = None) -> None:
-    """If it was the open one, the one before it is open now, on every device. ``replaced_collection`` stays until somebody
-    chooses a collection: whatever new cards went to without anybody naming a collection has to ask."""
+def collection_deleted(gone: str, _change: Any = None, into: Optional[str] = None) -> None:
+    """If it was the open one, the one before it is open now. ``replaced_collection`` stays until somebody chooses a
+    collection: whatever new cards went to without anybody naming a collection has to ask. ``into``: its copies live on
+    in this merged one, which is open instead of it."""
     with lock_for(preferences_path()):
         stored, files = load_preferences(), _files()
+        into = into if into in files else None
         if open_collection(stored, sorted({*files, gone}, key=collection_order)) == gone:
-            now = open_collection({**stored, "collection": None}, files)
-            _store({**stored, "collection": now, "former_collections": [name for name in _former(stored) if name != now], "replaced_collection": gone})
+            now = into or open_collection({**stored, "collection": None}, files)
+            stored = {**stored, "collection": now, "former_collections": [name for name in _former(stored) if name != now], "replaced_collection": None if into else gone}
+        _store(_moved(stored, "merged" if into else "deleted", gone, into))
+
+
+def collection_back(was: str, now: str, _deleted_by: str) -> None:
+    """It is open again, if nobody has chosen another one since."""
+    with lock_for(preferences_path()):
+        stored = load_preferences()
+        if stored.get("replaced_collection") == was:
+            stored = {**stored, "collection": now, "replaced_collection": None}
+        _store(_moved(stored, "back", was, now))
 
 
 def add_older(found: Dict[str, Any]) -> bool:
@@ -141,4 +176,5 @@ def _store(stored: Dict[str, Any]) -> None:
 
 persistence.rename_listeners.append(collection_renamed)
 persistence.delete_listeners.append(collection_deleted)
+persistence.back_listeners.append(collection_back)
 persistence.merge_listeners.append(merge_undone)

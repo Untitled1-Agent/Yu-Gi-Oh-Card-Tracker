@@ -1,7 +1,7 @@
 import { expect, type Page } from "@playwright/test";
 
 import { test } from "../quiet";
-import { change, expectAccessible, expectNoSidewaysScroll, makeCollection, openSignedIn, ownCollection } from "../app/helpers";
+import { change, expectAccessible, expectNoSidewaysScroll, makeCollection, onlyCollections, openSignedIn, ownCollection } from "../app/helpers";
 
 const CARD = { card_id: 1024, set_code: "DS18-EN024", rarity: "Common", storage_location: "Box" };
 const nameOf = (file: string) => file.replace(".json", "");
@@ -97,7 +97,7 @@ test("without any collection the pages say so, and the first one can be made", a
   await start(page);
   // The other tests of this server need theirs, so this page only sees none.
   let empty = true;
-  await page.route("**/api/v1/collections", (route) => (empty && route.request().method() === "GET" ? route.fulfill({ json: { collections: [] } }) : route.continue()));
+  await onlyCollections(page, () => (empty ? [] : undefined));
   for (const address of ["/", "/storage", "/sets", "/decks", "/add", "/cards"]) {
     await page.goto(address);
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
