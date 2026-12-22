@@ -9,7 +9,9 @@ Yes. OpenYuGi is a **local-first** application. All your data is stored in JSON 
 Yes, provided you can install Python 3.10+ and the required dependencies (OpenCV, etc.). Performance of the AI scanner might be limited on older models.
 
 ### How do I backup my collection?
-Simply copy the `data/` folder to a safe location (e.g., an external drive or cloud storage folder).
+Download a backup under **System → Settings**, or stop OpenYuGi and copy the `data/` folder to a safe location (e.g.,
+an external drive or cloud storage folder). Before an update changes your data, OpenYuGi makes a backup by itself in
+`data/backups/`; it is on the same disk, so it does not replace a copy elsewhere.
 
 ---
 
@@ -22,7 +24,7 @@ The scanner requires specific Python libraries to function. Ensure you have inst
 ```bash
 pip install -r requirements.txt
 ```
-**Note**: OpenYuGi uses **YOLOv8** and **EasyOCR/DocTR**. It does **NOT** use Tesseract. You do not need to install Tesseract.
+**Note**: Text is read by macOS itself. There is no text reader for Windows and Linux yet; the scan page says so. You do not need to install Tesseract.
 
 #### "Live Scan" is black / Camera not working
 1. Check if your browser/OS has granted camera permissions to the terminal or browser running the app.
@@ -32,7 +34,7 @@ pip install -r requirements.txt
 
 #### The Scanner isn't detecting my cards
 - Ensure the card is fully visible and placed on a contrasting background (e.g., a dark playmat).
-- Use the **Capture & Scan** button. The app does not currently support "continuous auto-scan" to save resources; it processes the frame you capture.
+- Hold still for a moment and avoid reflections, above all on the lower edge of the card. See [Card scanning](CardScanning.md).
 
 ### Data & Images
 
@@ -50,12 +52,11 @@ This often happens on **Windows** if:
 
 **Solution**: Close any external programs using the file and try again. The app has a built-in retry mechanism, but persistent locks will cause saves to fail.
 
+#### The page does not open after an update
+The first start of a new version makes a backup before it changes anything. With a few GB of data that takes some
+minutes, and the page only opens when it is finished. The console shows it, with the size. Please do not stop the app.
+
 #### App crashes on startup
 Check the console output. Common causes:
-- **Port 8080 in use**: Another app is using the default port.
+- **Port 8080 in use**: Another app is using the default port. Start with `python main.py --port 8081`.
 - **Corrupt Config**: Delete `data/config.json` to reset settings.
-
-### Advanced Debugging
-
-#### Enabling Debug Mode
-If you are developing or facing complex issues, you can enable the **Debug Lab** in the Scan tab. This provides a visual breakdown of the pipeline (Crop -> OCR -> Match).
