@@ -1,9 +1,15 @@
 from nicegui import ui, run
+from src.core.audit import audited
 from src.core.persistence import persistence, sanitize_collection_filename
+from src.ui.save_conflict import save_collection_from_ui, undo_collection_from_ui, error_text
+from src.services.undo_service import as_logged_change, revert_quantity
+from src.core.save_merge import SaveConflictError
+from src.services.pending_changelog import PendingChangelog
 from src.core.changelog_manager import changelog_manager
 from src.core.models import Collection, CollectionCard, CollectionVariant, CollectionEntry, Card, CardMetadata
 from src.services.ygo_api import ygo_service, ApiCard
 from src.services.image_manager import image_manager
+from src.services import image_sync
 from src.core.config import config_manager
 from src.core.utils import transform_set_code, generate_variant_id, normalize_set_code, LANGUAGE_COUNTRY_MAP, REGION_TO_LANGUAGE_MAP, is_set_code_compatible, extract_language_code
 from src.ui.components.filter_pane import FilterPane
@@ -11,8 +17,10 @@ from src.ui.components.single_card_view import SingleCardView
 from src.ui.theme import METRIC_VALUE_CLASSES, page_header
 from src.services.collection_editor import CollectionEditor
 from src.services.pricing_service import pricing_service
+from src.services.search_service import SearchService, search_service
 from dataclasses import dataclass, field, replace
-from typing import List, Optional, Dict, Set, Callable
+from typing import List, Optional, Dict, Set, Callable, Tuple
+from urllib.parse import urlencode
 import asyncio
 import traceback
 import re
@@ -38,6 +46,33 @@ class CardViewModel:
     lowest_price: float = 0.0
     owned_languages: Set[str] = field(default_factory=set)
     owned_conditions: Set[str] = field(default_factory=set)
+    owned_storages: Set[str] = field(default_factory=set)
+    storage_entries: List[CollectionEntry] = field(default_factory=list)
+
+
+def build_storage_navigation_url(
+    location: str,
+    position: Optional[str] = None,
+    collection_file: Optional[str] = None,
+) -> str:
+    params = {'location': location}
+    if position:
+        params['position'] = position
+    if collection_file:
+        params['collection'] = collection_file
+    return f"/storage?{urlencode(params)}"
+
+
+def _unique_storage_chips(entries: List[CollectionEntry], max_chips: int = 2) -> List[Tuple[str, Optional[str], int]]:
+    """Aggregates entries into unique (storage_location, storage_position, qty) tuples for UI chips."""
+    counts: Dict[Tuple[str, Optional[str]], int] = {}
+    for e in entries:
+        if e.quantity <= 0 or not e.storage_location:
+            continue
+        key = (e.storage_location, e.storage_position)
+        counts[key] = counts.get(key, 0) + e.quantity
+    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0][0].lower(), (kv[0][1] or '').lower()))
+    return [(loc, pos, qty) for (loc, pos), qty in ordered[:max_chips]]
 
 @dataclass
 class CollectorRow:
@@ -63,11 +98,17 @@ def build_consolidated_vms(api_cards: List[ApiCard], owned_details: Dict[int, Co
         qty = c_card.total_quantity if c_card else 0
         owned_langs = set()
         owned_conds = set()
+        owned_storages = set()
+        storage_entries: List[CollectionEntry] = []
         if c_card:
             for v in c_card.variants:
                 for e in v.entries:
+                    if e.quantity <= 0:
+                        continue
                     owned_langs.add(e.language)
                     owned_conds.add(e.condition)
+                    owned_storages.add(e.storage_location if e.storage_location else 'None')
+                    storage_entries.append(e)
 
         lowest = 0.0
         prices = []
@@ -82,7 +123,7 @@ def build_consolidated_vms(api_cards: List[ApiCard], owned_details: Dict[int, Co
         if prices:
             lowest = min(prices)
 
-        vms.append(CardViewModel(card, qty, qty > 0, lowest, owned_langs, owned_conds))
+        vms.append(CardViewModel(card, qty, qty > 0, lowest, owned_langs, owned_conds, owned_storages, storage_entries))
     return vms
 
 
@@ -114,18 +155,13 @@ def get_display_price_for_variant(card: ApiCard, variant_id: Optional[str] = Non
     if not matched_variant_id and set_code and rarity:
         matched_variant_id = generate_variant_id(card.id, set_code, rarity, effective_image_id)
 
-    # 1. Try daily pricing
-    if matched_variant_id:
-        try:
-            c_id_str = str(card.id)
-            v_id_str = str(matched_variant_id)
-            if c_id_str in pricing_service.daily_pricing and v_id_str in pricing_service.daily_pricing[c_id_str]:
-                cm_data = pricing_service.daily_pricing[c_id_str][v_id_str].get('cardmarket', {})
-                if cm_data:
-                    latest_date = max(cm_data.keys())
-                    return float(cm_data[latest_date])
-        except Exception:
-            pass
+    # 1. Price history: the printing's newest EUR market value, else the card-level one (D4)
+    try:
+        stored = pricing_service.market_price(card.id, matched_variant_id)
+        if stored is not None:
+            return stored
+    except Exception:
+        pass
 
     # 2. Fallback to set_price from matching set
     if matched_set and matched_set.set_price:
@@ -420,15 +456,18 @@ class CollectionPage:
         self.api_card_map = {}
         self.save_task = None
         self.metrics = None
+        # Undo entries are written only after the change is saved (#600).
+        self.pending_log = PendingChangelog(changelog_manager)
 
     async def _perform_save(self):
         try:
             if self.state['current_collection'] and self.state['selected_file']:
-                 await run.io_bound(persistence.save_collection, self.state['current_collection'], self.state['selected_file'])
+                 await save_collection_from_ui(self.state['current_collection'], self.state['selected_file'],
+                                               self.pending_log)
                  logger.info(f"Debounced save complete for {self.state['selected_file']}")
         except Exception as e:
             logger.error(f"Error in debounced save: {e}")
-            ui.notify(f"Save Failed: {e}", type='negative')
+            ui.notify(f"Save Failed: {error_text(e)}", type='negative')
         finally:
             self.save_task = None
 
@@ -436,10 +475,19 @@ class CollectionPage:
         if self.save_task:
             self.save_task.cancel()
 
+        try:
+            client = ui.context.client
+        except RuntimeError:
+            client = None
+
         async def delayed_save():
             try:
                 await asyncio.sleep(2.0) # 2 seconds debounce
-                await self._perform_save()
+                if client is not None:  # keep the page so a conflict dialog can be shown
+                    with client:
+                        await self._perform_save()
+                else:
+                    await self._perform_save()
             except asyncio.CancelledError:
                 pass
 
@@ -614,30 +662,37 @@ class CollectionPage:
 
         res = list(source)
 
-        txt = self.state['search_text'].lower()
+        txt = (self.state['search_text'] or '').strip()
+        search_scores: Dict[int, float] = {}
         if txt:
-            def matches_search(item):
-                # 1. Check common fields
-                if (txt in item.api_card.name.lower() or
-                    txt in item.api_card.type.lower() or
-                    txt in item.api_card.desc.lower()):
-                    return True
+            lang_code = (self.state.get('language') or 'en').lower()
+            search_service.sync_from_ygo_service(ygo_service, primary_language=lang_code)
+            source_ids = {item.api_card.id for item in res}
+            if source_ids and source_ids.issubset(search_service._cards_by_id.keys()):
+                active_search = search_service
+            else:
+                active_search = SearchService()
+                unique_cards = list({item.api_card.id: item.api_card for item in res}.values())
+                active_search.build_index(unique_cards, primary_language=lang_code)
 
-                # 2. Check Set Code
-                if self.state['view_scope'] == 'consolidated':
-                    # In consolidated view, check if ANY of the card's sets match
-                    if item.api_card.card_sets:
-                        for s in item.api_card.card_sets:
-                            if txt in s.set_code.lower():
-                                return True
-                else:
-                    # In collectors view, check the SPECIFIC set code of this row
-                    if hasattr(item, 'set_code') and txt in item.set_code.lower():
-                        return True
+            search_scores = active_search.search_card_scores(
+                txt,
+                collection=self.state.get('current_collection'),
+                include_description=True,
+                primary_language=lang_code,
+            )
 
-                return False
-
-            res = [c for c in res if matches_search(c)]
+            if self.state['view_scope'] == 'collectors':
+                txt_lower = txt.lower()
+                filtered_rows = []
+                for item in res:
+                    if item.api_card.id in search_scores:
+                        filtered_rows.append(item)
+                    elif hasattr(item, 'set_code') and txt_lower in (item.set_code or '').lower():
+                        filtered_rows.append(item)
+                res = filtered_rows
+            else:
+                res = [c for c in res if c.api_card.id in search_scores]
 
         if self.state['only_owned']:
             res = [c for c in res if c.is_owned]
@@ -690,10 +745,19 @@ class CollectionPage:
                         new_item = replace(item, owned_count=visible_qty)
                         new_res.append(new_item)
                 else:
-                    new_res.append(item)
+                    if item.storage_entries:
+                        visible_qty = 0
+                        for e in item.storage_entries:
+                            loc = e.storage_location if e.storage_location else 'None'
+                            if loc in selected_storage:
+                                visible_qty += e.quantity
+                        if visible_qty > 0:
+                            new_item = replace(item, owned_quantity=visible_qty, is_owned=True)
+                            new_res.append(new_item)
+                    elif item.owned_storages and any(loc in selected_storage for loc in item.owned_storages):
+                        new_res.append(item)
 
-            if self.state['view_scope'] == 'collectors':
-                res = new_res
+            res = new_res
 
         if self.state['filter_attr']:
             res = [c for c in res if c.api_card.attribute == self.state['filter_attr']]
@@ -777,7 +841,10 @@ class CollectionPage:
         reverse = self.state.get('sort_descending', False)
 
         if key == 'Name':
-            res.sort(key=lambda x: x.api_card.name, reverse=reverse)
+            if search_scores and not reverse:
+                res.sort(key=lambda x: (-search_scores.get(x.api_card.id, 0.0), x.api_card.name))
+            else:
+                res.sort(key=lambda x: x.api_card.name, reverse=reverse)
         elif key == 'ATK':
             res.sort(key=lambda x: (x.api_card.atk or -1), reverse=reverse)
         elif key == 'DEF':
@@ -958,22 +1025,32 @@ class CollectionPage:
                 total_qty = c_card.total_quantity
                 owned_langs = set()
                 owned_conds = set()
+                owned_storages = set()
+                storage_entries: List[CollectionEntry] = []
                 for v in c_card.variants:
                     for e in v.entries:
+                        if e.quantity <= 0:
+                            continue
                         owned_langs.add(e.language)
                         owned_conds.add(e.condition)
+                        owned_storages.add(e.storage_location if e.storage_location else 'None')
+                        storage_entries.append(e)
 
                 vm = self.state['cards_consolidated'][vm_index]
                 vm.owned_quantity = total_qty
                 vm.is_owned = total_qty > 0
                 vm.owned_languages = owned_langs
                 vm.owned_conditions = owned_conds
+                vm.owned_storages = owned_storages
+                vm.storage_entries = storage_entries
             else:
                 vm = self.state['cards_consolidated'][vm_index]
                 vm.owned_quantity = 0
                 vm.is_owned = False
                 vm.owned_languages = set()
                 vm.owned_conditions = set()
+                vm.owned_storages = set()
+                vm.storage_entries = []
 
         # 2. Update Collectors View
         if not variant_id:
@@ -1126,74 +1203,78 @@ class CollectionPage:
                      )
                      self.state['cards_collectors'].append(ph_row)
 
+    async def flush_pending_save(self) -> bool:
+        """Save a scheduled change now; False if it could not be saved."""
+        if self.save_task:
+            self.save_task.cancel()
+            self.save_task = None
+        col_name = self.state['selected_file']
+        if not col_name or not self.pending_log.has_pending(col_name):
+            return True
+        try:
+            await save_collection_from_ui(self.state['current_collection'], col_name, self.pending_log)
+        except Exception as e:
+            logger.error(f"Save before undo failed: {e}")
+            return False
+        return True
+
+    @audited("Undo last change")
     async def undo_last_action(self):
         col_name = self.state['selected_file']
         if not col_name: return
+        if not await self.flush_pending_save():
+            ui.notify('Resolve the unsaved change first; nothing was undone.', type='warning')
+            return
 
-        last_change = changelog_manager.undo_last_change(col_name)
-        if last_change:
-            # Batch Undo
-            if last_change.get('type') == 'batch':
-                changes = last_change.get('changes', [])
-                count = 0
-                if self.state['current_collection']:
-                    col = self.state['current_collection']
-                    for c in changes:
-                        action = c['action']
-                        qty = c['quantity']
-                        data = c['card_data']
-                        revert_qty = -qty if action == 'ADD' else qty
+        col = self.state['current_collection']
+        if not col:
+            return
 
-                        api_card = self.api_card_map.get(data['card_id'])
-                        if api_card:
-                             CollectionEditor.apply_change(
-                                 collection=col,
-                                 api_card=api_card,
-                                 set_code=data.get('set_code', ''),
-                                 rarity=data.get('rarity', ''),
-                                 language=data['language'],
-                                 quantity=revert_qty,
-                                 condition=data['condition'],
-                                 first_edition=data['first_edition'],
-                                 image_id=data.get('image_id'),
-                                 variant_id=data.get('variant_id'),
-                                 mode='ADD'
-                             )
-                             count += 1
+        def revert(work, change):
+            entries = change.get('changes', []) if change.get('type') == 'batch' else [change]
+            for c in entries:
+                data = c['card_data']
+                revert_qty = revert_quantity(c)  # refuses legacy SET entries
+                api_card = self.api_card_map.get(data['card_id'])
+                if not api_card:
+                    raise ValueError("Card data not found for undo.")
+                CollectionEditor.apply_change(
+                    collection=work,
+                    api_card=api_card,
+                    set_code=data.get('set_code', ''),
+                    rarity=data.get('rarity', ''),
+                    language=data['language'],
+                    quantity=revert_qty,
+                    condition=data['condition'],
+                    first_edition=data['first_edition'],
+                    image_id=data.get('image_id'),
+                    variant_id=data.get('variant_id'),
+                    mode='ADD',
+                    storage_location=data.get('storage_location'),
+                    storage_position=data.get('storage_position'),
+                )
 
-                    await run.io_bound(persistence.save_collection, col, col_name)
-                    ui.notify(f"Undid batch: {last_change.get('description')}", type='positive')
-                    await self.load_data(keep_page=True)
-                    self.render_header.refresh()
-                return
-
-            # Single Undo
-            action = last_change['action']
-            qty = last_change['quantity']
-            data = last_change['card_data']
-            revert_qty = -qty if action == 'ADD' else qty
-
-            api_card = self.api_card_map.get(data['card_id'])
-            if api_card:
-                 await self.save_card_change(
-                     api_card=api_card,
-                     set_code=data.get('set_code', ''),
-                     rarity=data.get('rarity', ''),
-                     language=data['language'],
-                     quantity=revert_qty,
-                     condition=data['condition'],
-                     first_edition=data['first_edition'],
-                     image_id=data.get('image_id'),
-                     variant_id=data.get('variant_id'),
-                     mode='ADD',
-                     skip_log=True
-                 )
-                 ui.notify(f"Undid: {action}", type='positive')
-                 self.render_header.refresh()
-            else:
-                ui.notify("Error: Card data not found for undo.", type='negative')
-        else:
+        # Revert on a copy, save it, and only then mark the change undone (#600):
+        # a refused save leaves the page and the changelog as they were.
+        try:
+            undone = await undo_collection_from_ui(col, col_name, changelog_manager, revert)
+        except SaveConflictError:
+            return  # the dialog explains it; Undo can be retried
+        except Exception as e:
+            logger.error(f"Undo failed: {e}")
+            ui.notify(f"Undo failed: {error_text(e)}", type='negative')
+            return
+        if not undone:
             ui.notify("Nothing to undo.", type='warning')
+            return
+        last_change, saved = undone
+        self.state['current_collection'] = saved
+        if last_change.get('type') == 'batch':
+            ui.notify(f"Undid batch: {last_change.get('description')}", type='positive')
+        else:
+            ui.notify(f"Undid: {last_change['action']}", type='positive')
+        await self.load_data(keep_page=True)
+        self.render_header.refresh()
 
     async def save_card_change(self, api_card: ApiCard, set_code, rarity, language, quantity, condition, first_edition, image_id: Optional[int] = None, variant_id: Optional[str] = None, mode: str = 'SET', skip_log: bool = False, storage_location: Optional[str] = None, **kwargs):
         if not self.state['current_collection']:
@@ -1253,7 +1334,7 @@ class CollectionPage:
                                 'card_id': api_card.id, 'variant_id': variant_id, 'set_code': set_code, 'rarity': rarity, 'language': language, 'condition': condition, 'first_edition': first_edition, 'image_id': image_id, 'storage_location': storage_location
                             }}
                         ]
-                        changelog_manager.log_batch_change(self.state['selected_file'], "Moved Entry", changes)
+                        self.pending_log.log_batch_change(self.state['selected_file'], "Moved Entry", changes)
 
             else:
                 # Standard ADD/SET
@@ -1266,6 +1347,10 @@ class CollectionPage:
                     language=config_manager.get_language().lower()
                 )
 
+                previous = CollectionEditor.get_quantity(
+                    col, api_card.id, variant_id, set_code, rarity, image_id, language, condition,
+                    first_edition, storage_location=storage_location,
+                )
                 modified = CollectionEditor.apply_change(
                     collection=col,
                     api_card=api_card,
@@ -1297,7 +1382,9 @@ class CollectionPage:
                         'variant_id': variant_id,
                         'storage_location': storage_location
                     }
-                    changelog_manager.log_change(self.state['selected_file'], mode, card_data, quantity)
+                    logged = as_logged_change(mode, quantity, previous)  # SET -> ADD/REMOVE of the difference
+                    if logged:
+                        self.pending_log.log_change(self.state['selected_file'], logged[0], card_data, logged[1])
 
             if modified:
                 await self.apply_filters(reset_page=False)
@@ -1310,7 +1397,7 @@ class CollectionPage:
 
         except Exception as e:
             logger.error(f"Error saving collection: {e}", exc_info=True)
-            ui.notify(f"Error saving: {e}", type='negative')
+            ui.notify(f"Error saving: {error_text(e)}", type='negative')
 
     async def open_single_view(self, card: ApiCard, is_owned: bool = False, quantity: int = 0, initial_set: str = None, owned_languages: Set[str] = None, rarity: str = None, set_name: str = None, language: str = None, condition: str = "Near Mint", first_edition: bool = False, image_url: str = None, image_id: int = None, set_price: float = 0.0, variant_id: str = None):
         async def on_save(c, set_code, rarity, language, quantity, condition, first_edition, image_id, variant_id, mode, **kwargs):
@@ -1416,6 +1503,21 @@ class CollectionPage:
 
     # --- Renderers ---
 
+    def _render_storage_chips(self, entries: List[CollectionEntry], max_chips: int = 2):
+        chips = _unique_storage_chips(entries, max_chips=max_chips)
+        if not chips:
+            return
+        selected_file = self.state.get('selected_file')
+        with ui.row().classes('w-full flex-wrap gap-1 mt-1'):
+            for loc, pos, _qty in chips:
+                label_txt = f"{loc} · {pos}" if pos else loc
+                url = build_storage_navigation_url(loc, pos, selected_file)
+                btn = ui.button(label_txt, icon='place').props('dense flat no-caps size=xs color=amber') \
+                    .classes('text-[10px] px-1 py-0 min-h-0 bg-amber-950/60 border border-amber-500/40 rounded max-w-full truncate')
+                btn.on('click.stop', lambda _e, target=url: ui.navigate.to(target))
+                with btn:
+                    ui.tooltip(f"Jump to {label_txt} in Storage")
+
     def render_consolidated_grid(self, items: List[CardViewModel]):
         with ui.element('div').classes(f'grid {CARD_GRID_COLUMNS} gap-4 w-full'):
             for vm in items:
@@ -1440,6 +1542,8 @@ class CollectionPage:
                     with ui.column().classes('p-2 gap-0 w-full'):
                         ui.label(card.name).classes('text-xs font-bold truncate w-full')
                         ui.label(card.type).classes('text-[10px] text-gray-400 truncate w-full')
+                        if vm.storage_entries:
+                            self._render_storage_chips(vm.storage_entries, max_chips=1)
 
                     self._setup_card_tooltip(card)
 
@@ -1464,6 +1568,8 @@ class CollectionPage:
                         ui.label(card.name).classes('truncate text-sm font-bold')
                         if card.level:
                             ui.label(f"Lv {card.level}").classes('text-[10px] text-gray-500')
+                        if vm.storage_entries:
+                            self._render_storage_chips(vm.storage_entries, max_chips=2)
                     ui.label(card.race).classes('text-xs text-gray-400')
                     ui.label(card.type).classes('text-xs text-gray-400')
 
@@ -1495,6 +1601,7 @@ class CollectionPage:
 
                 img_src = item.image_url
                 img_id = item.image_id if item.image_id else (item.api_card.card_images[0].id if item.api_card.card_images else item.api_card.id)
+                img_id = image_sync.display_image_id(item.api_card.id, item.set_code, item.rarity, img_id)
                 if image_manager.image_exists(img_id):
                     img_src = f"/images/{img_id}.jpg"
 
@@ -1502,7 +1609,10 @@ class CollectionPage:
                         .on('click', lambda c=item: self.open_single_view(c.api_card, c.is_owned, c.owned_count, initial_set=c.set_code, rarity=c.rarity, set_name=c.set_name, language=c.language, condition=c.condition, first_edition=c.first_edition, image_url=c.image_url, image_id=c.image_id, set_price=c.price, variant_id=c.variant_id)):
                     with ui.image(img_src).classes('h-10 w-8 object-cover'):
                          self._setup_card_tooltip(item.api_card, specific_image_id=item.image_id)
-                    ui.label(item.api_card.name).classes('truncate text-sm font-bold')
+                    with ui.column().classes('gap-0'):
+                        ui.label(item.api_card.name).classes('truncate text-sm font-bold')
+                        if item.entries:
+                            self._render_storage_chips(item.entries, max_chips=2)
                     with ui.column().classes('gap-0'):
                         ui.label(item.set_code).classes('text-xs font-mono font-bold text-yellow-500')
                         ui.label(item.set_name).classes('text-xs text-gray-400 truncate')
@@ -1541,6 +1651,7 @@ class CollectionPage:
 
                 img_src = item.image_url
                 img_id = item.image_id if item.image_id else (item.api_card.card_images[0].id if item.api_card.card_images else item.api_card.id)
+                img_id = image_sync.display_image_id(item.api_card.id, item.set_code, item.rarity, img_id)
                 if image_manager.image_exists(img_id):
                     img_src = f"/images/{img_id}.jpg"
 
@@ -1576,6 +1687,8 @@ class CollectionPage:
                         ui.label(f"{item.rarity}").classes('text-[10px] text-gray-400')
                         if show_price:
                             ui.label(f"€{item.price:.2f}").classes('text-xs text-green-400')
+                        if item.entries:
+                            self._render_storage_chips(item.entries, max_chips=1)
 
                     self._setup_card_tooltip(item.api_card, specific_image_id=item.image_id)
 
@@ -1622,7 +1735,7 @@ class CollectionPage:
                 # Create empty collection
                 new_col = Collection(name=name.replace('.json', '').replace('.yaml', '').replace('.yml', ''), cards=[])
                 try:
-                    await run.io_bound(persistence.save_collection, new_col, name)
+                    await save_collection_from_ui(new_col, name)
                     ui.notify(f'Collection "{name}" created.', type='positive')
                     self.state['selected_file'] = name
                     d.close()
@@ -1689,10 +1802,10 @@ class CollectionPage:
                 self.state['search_text'] = e.value
                 await self.apply_filters()
 
-            with ui.input(placeholder='Search...', on_change=on_search) \
-                .props('debounce=300 icon=search').classes('w-64') as i:
+            with ui.input(placeholder='Search name, set, passcode, rarity, storage...', on_change=on_search) \
+                .props('debounce=250 icon=search clearable').classes('w-72') as i:
                 i.value = self.state['search_text']
-                ui.tooltip('Search by card name, type, or description')
+                ui.tooltip('Fuzzy multilingual search across card names, set codes, passcodes, archetypes, rarities, and storage locations')
 
             async def on_sort_change(e):
                 self.state['sort_by'] = e.value

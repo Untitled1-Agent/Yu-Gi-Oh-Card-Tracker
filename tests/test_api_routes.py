@@ -4,8 +4,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from src.api import routes
-from src.core.models import ApiCard, ApiCardImage, ApiCardSet, Collection
+from nicegui import run as nicegui_run
+
+from src.api import common, routes, routes_collections
+from src.api.auth import Principal, get_principal
+from src.core.models import ApiCard, ApiCardImage, ApiCardSet, Collection, StorageDefinition
 from src.core.persistence import PersistenceManager
 
 
@@ -17,13 +20,13 @@ def api_client(tmp_path, monkeypatch):
     changelogs_dir.mkdir()
 
     test_persistence = PersistenceManager(data_dir=str(collections_dir), decks_dir=str(tmp_path / "decks"))
-    monkeypatch.setattr(routes, "persistence", test_persistence)
-    monkeypatch.setattr(routes.changelog_manager, "data_dir", str(changelogs_dir))
+    monkeypatch.setattr(common, "persistence", test_persistence)
+    monkeypatch.setattr(common.changelog_manager, "data_dir", str(changelogs_dir))
 
     async def immediate_io_bound(func: Any, *args: Any, **kwargs: Any):
         return func(*args, **kwargs)
 
-    monkeypatch.setattr(routes.run, "io_bound", immediate_io_bound)
+    monkeypatch.setattr(nicegui_run, "io_bound", immediate_io_bound)
 
     card = ApiCard(
         id=1,
@@ -54,16 +57,18 @@ def api_client(tmp_path, monkeypatch):
     async def load_card_database(language: str = "en"):
         return [card]
 
-    monkeypatch.setattr(routes.ygo_service, "load_card_database", load_card_database)
+    monkeypatch.setattr(common.ygo_service, "load_card_database", load_card_database)
     # Route behavior is tested on an isolated app; main.app's authentication
     # boundary is covered separately in test_auth.py.
     test_app = FastAPI()
     test_app.include_router(routes.router)
+    # Scope enforcement is covered in test_api_keys.py; act as the session owner here.
+    test_app.dependency_overrides[get_principal] = lambda: Principal(kind="user", name="admin", scope="admin")
     return TestClient(test_app)
 
 
 def test_list_collections(api_client):
-    routes.persistence.save_collection(Collection(name="Test"), "test.json")
+    common.persistence.save_collection(Collection(name="Test"), "test.json")
 
     response = api_client.get("/api/v1/collections")
 
@@ -72,7 +77,7 @@ def test_list_collections(api_client):
 
 
 def test_get_collection(api_client):
-    routes.persistence.save_collection(Collection(name="Test"), "test.json")
+    common.persistence.save_collection(Collection(name="Test"), "test.json")
 
     response = api_client.get("/api/v1/collections/test.json")
 
@@ -82,7 +87,9 @@ def test_get_collection(api_client):
 
 
 def test_add_card(api_client):
-    routes.persistence.save_collection(Collection(name="Test"), "test.json")
+    common.persistence.save_collection(
+        Collection(name="Test", storage_definitions=[StorageDefinition(name="Binder A")]), "test.json"
+    )
 
     response = api_client.post(
         "/api/v1/collections/test.json/cards",
@@ -106,7 +113,7 @@ def test_add_card(api_client):
 
 
 def test_set_quantity(api_client):
-    routes.persistence.save_collection(Collection(name="Test"), "test.json")
+    common.persistence.save_collection(Collection(name="Test"), "test.json")
     api_client.post(
         "/api/v1/collections/test.json/cards",
         json={
@@ -140,7 +147,7 @@ def test_set_quantity(api_client):
 
 
 def test_delete_card(api_client):
-    routes.persistence.save_collection(Collection(name="Test"), "test.json")
+    common.persistence.save_collection(Collection(name="Test"), "test.json")
     api_client.post(
         "/api/v1/collections/test.json/cards",
         json={
@@ -176,8 +183,8 @@ def test_import_card_from_yugipedia(api_client, monkeypatch):
         assert selected_sets == [{"set_code": "IMP-001"}]
         return True, "Imported card"
 
-    monkeypatch.setattr(routes.yugipedia_service, "get_card_details", get_card_details)
-    monkeypatch.setattr(routes.ygo_service, "import_from_yugipedia", import_from_yugipedia)
+    monkeypatch.setattr(common.yugipedia_service, "get_card_details", get_card_details)
+    monkeypatch.setattr(common.ygo_service, "import_from_yugipedia", import_from_yugipedia)
 
     response = api_client.post("/api/v1/db/import/card", json={"url": "https://yugipedia.test/card"})
 
@@ -193,8 +200,8 @@ def test_import_set_from_yugipedia(api_client, monkeypatch):
         assert set_data["code"] == "IMP"
         return True, "Imported set"
 
-    monkeypatch.setattr(routes.yugipedia_service, "get_set_details", get_set_details)
-    monkeypatch.setattr(routes.ygo_service, "import_set_from_yugipedia", import_set_from_yugipedia)
+    monkeypatch.setattr(common.yugipedia_service, "get_set_details", get_set_details)
+    monkeypatch.setattr(common.ygo_service, "import_set_from_yugipedia", import_set_from_yugipedia)
 
     response = api_client.post("/api/v1/db/import/set", json={"url": "https://yugipedia.test/set"})
 

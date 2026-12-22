@@ -49,6 +49,7 @@ The data structure is hierarchical to support aggregation and variant management
 ### 3.2. Reference Data (`ApiCard`)
 *   `ApiCard` objects are transient (loaded from `card_db.json` cache).
 *   They are **never** serialized into the user's collection JSON.
+*   Local catalog edits live in the **catalog overlay** `data/db/overlay.json` (`src/services/catalog_overlay.py`, `docs/Catalog.md`), applied on every load and refresh. Change the catalog only through `ygo_service` methods (they record the overlay and the history); code that edits `ApiCard` objects and calls `save_card_database` directly loses its change at the next refresh.
 *   The UI joins `CollectionCard` (User Data) with `ApiCard` (Metadata) at runtime using `ygo_service`.
 
 ---
@@ -64,6 +65,15 @@ The Transaction Manager.
 *   **`move_card(...)`**: Atomic transfer between storage locations.
     *   Implemented as `remove(from_storage)` then `add(to_storage)`.
     *   Validates availability before execution.
+
+### 4.1.1. Audit History (`src/core/audit.py`)
+*   Append-only JSONL log under `data/audit/` (one file per UTC month); see `docs/History.md`.
+*   Persistence, catalog, pricing, banlist, settings and deck-library writes record entries automatically (actor + source from `src/core/actor_context.py`, before/after of what changed).
+*   New data writers must call `audit.record(...)` (or `audit_snapshots.record_document_change`) after a successful write; group multi-step operations with `audit.batch(...)`.
+*   Hold `src.core.file_locks.lock_for(path)` from reading the old state through the write and `audit.record`, so entries match the file.
+*   Failed history writes are spooled to `data/audit/pending.jsonl` and retried; deletes and large bulk changes keep the full before/after in `data/audit/blobs/`.
+*   *Pitfall*: `run.io_bound` drops context variables. Use `src.services.async_utils.io_bound` when a blocking call writes audited data for a request.
+*   Undo never deletes history: `ChangelogManager.undo_last_change` appends an `undo` marker plus an audit `undo` entry.
 
 ### 4.2. Scanner Architecture (`src/services/scanner/`)
 An Event-Driven State Machine.

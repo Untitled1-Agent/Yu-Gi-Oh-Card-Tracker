@@ -1,0 +1,293 @@
+# REST API (`/api/v1`)
+
+OpenYuGi exposes a JSON API under `/api/v1` for scripts, agents and the MCP server. Interactive OpenAPI docs live at **`/api/docs`** (schema: `/api/openapi.json`); both need a signed-in browser session or any valid API key.
+
+## Authentication
+
+Every `/api/` request is authenticated in one of two ways:
+
+| Method | How | Scope |
+| --- | --- | --- |
+| Browser session | Sign in through the UI; the session cookie is sent automatically | `admin` (the single local owner) |
+| API key | `Authorization: Bearer oyk_<id>_<secret>` | The key's scope |
+
+UI pages and static files (`/`, `/settings`, `/images/...`) accept **only** the browser session; a bearer key there redirects to `/login`. If a request carries both a session cookie and a bearer key, the key is used.
+
+### Creating keys
+
+- **Settings → API keys**: enter a name, pick a scope and an optional expiry, click **Create key**. The key is shown **once** in a dialog with a copy button; afterwards only its prefix (`oyk_<id>_…`) is shown. Revoke a key from the same table.
+- **CLI** (headless servers; run from the OpenYuGi root directory):
+
+  ```bash
+  python -m src.cli api-key create --name mac-agent --scope write --expires-days 90   # prints the key once on stdout
+  python -m src.cli api-key list
+  python -m src.cli api-key revoke <key-id>
+  ```
+
+  `create` prints only the key on stdout (messages go to stderr), so `KEY=$(python -m src.cli api-key create ...)` works. Changes made with the CLI apply to a running server immediately.
+- **API** (admin scope): `GET /api/v1/keys`, `POST /api/v1/keys` (`{"name", "scope", "expires_in_days"?}`; the response contains `key` once), `DELETE /api/v1/keys/{id}` (revoke).
+
+### Storage and secrecy
+
+- Keys live in `data/api_keys.json` (`schema_version: 1`, file mode `0600`). Only a per-key random salt and `HMAC-SHA256(salt, key)` are stored — never the key. Verification uses a constant-time comparison.
+- Key values are never logged, stored, or shown again after creation. Log lines refer to keys by id and name only.
+- Revoked keys stay in the file with `revoked_at` set so history entries can still name them.
+- `data/api_keys.json` holds credential material: exclude it, and its lock file `data/.api_keys.json.lock`, from backups and exports, like `config.json` and `data/.storage_secret`.
+- OpenYuGi does not terminate TLS. Send keys over the network only through an HTTPS reverse proxy.
+
+## Scopes
+
+Scopes are hierarchical: `admin` ⊃ `write` ⊃ `read`.
+
+| Scope | Allows |
+| --- | --- |
+| `read` | All `GET` requests, `/api/docs`, `/api/openapi.json` |
+| `write` | `read` + mutations of user data (create collections, add/change/remove cards) |
+| `admin` | `write` + deleting whole collections, catalog changes (card/set database, imports), backup/restore, settings, API keys |
+
+### Declaring the scope of a route (for contributors)
+
+`src/api/auth.py` provides the dependencies; the middleware has already authenticated the caller and stored a `Principal` on `request.state`.
+
+- **Routes live in one module per area** (`src/api/routes_collections.py`, `routes_decks.py`, `routes_storage.py`, `routes_settings.py`, `routes_db.py` (catalog reads, Yugipedia imports), `routes_catalog.py` (catalog administration: overlay, migration, card/variant/set edits, banlists), `routes_history.py`, ...). Create an area router with `make_router("<tag>")` from `src/api/common.py` and register it in `AREA_ROUTERS` in `src/api/routes.py`, the single registration point; `main.py` and `/api/docs` pick it up from there.
+- **Every `/api` route must declare a scope.** `make_router` applies `require_method_scope` (`GET`/`HEAD`/`OPTIONS` need `read`, every other method needs `write`), as does `src.api.auth_routes.router`; a plain `APIRouter` does **not** inherit it.
+- The guard test in `tests/test_api_keys.py` walks every registered `/api` route (`unscoped_api_routes(main.app)`) and fails CI if one has no declared scope. It also reports mounted sub-apps and raw Starlette/WebSocket routes under `/api/`: those bypass FastAPI dependencies, so they must enforce scopes themselves and say so with `setattr(app_or_endpoint, SCOPE_MARKER, "<scope>")` from `src/api/auth.py`.
+- Fail-closed default: independent of route dependencies, the middleware refuses non-read methods to keys below `write` (403), so a forgotten dependency never lets a `read` key mutate. It cannot infer `admin`, so admin routes must declare it.
+- Admin routes add `dependencies=[Depends(require_scope("admin"))]` (`dependencies=ADMIN` from `src/api/common.py`). Use it for catalog, backup, settings and key routes, **including admin `GET`s** that expose sensitive data.
+- A handler that needs the caller can take `principal: Principal = Depends(get_principal)`.
+- Tests of an isolated router can set `app.dependency_overrides[get_principal] = lambda: Principal(kind="user", name="admin", scope="admin")` (see `tests/test_api_routes.py`). Area modules reach services through `src/api/common.py`, so tests swap them in one place, e.g. `monkeypatch.setattr(common, "persistence", PersistenceManager(...))`.
+
+## Actor context
+
+The middleware sets a request-scoped actor (`src/core/actor_context.py`) that services read with `get_current_actor()`, e.g. for the history log:
+
+| Caller | `Actor` |
+| --- | --- |
+| Browser session, UI page | `kind="user"`, `name=<username>`, `source="ui"` |
+| Browser session, `/api/` | `kind="user"`, `name=<username>`, `source="api"` |
+| API key | `kind="api_key"`, `name=<key name>`, `key_id=<id>`, `source="api"` |
+| API key with header `X-OpenYuGi-Source: mcp` | as above with `source="mcp"` |
+| No HTTP request (UI events over the websocket, CLI, background jobs) | default `kind="user"`, `name="local-user"`, `source="ui"` unless wrapped in `acting_as(...)`. The owner's name is the configured username everywhere; `local-user` is only the fallback, so readers (history log, #569) should show the default UI actor as the configured username. |
+
+`nicegui.run.io_bound` does **not** carry context variables into its worker thread. Use the shared helper **`io_bound(func, *args, **kwargs)` from `src/services/async_utils.py`** instead: it runs `func` in a worker thread inside `contextvars.copy_context()`, so the request's actor is visible there. API routes (`_io_bound` in `src/api/common.py`) and the services they reach (`ygo_api`, `yugipedia_service`, `banlist_service`, `image_manager`) already use it; new service code must too (`asyncio.to_thread` also copies the context).
+
+## Errors
+
+All authentication errors are JSON `{"detail": "..."}`:
+
+| Status | When | `detail` |
+| --- | --- | --- |
+| 401 | No session and no bearer key (header `WWW-Authenticate: Bearer`) | `Not authenticated` |
+| 401 | Unknown, malformed, revoked or expired key | `Invalid API key` |
+| 403 | Valid caller, insufficient scope | `Insufficient scope: requires '<scope>'` |
+| 429 | An invalid key from a client with 10 failed key attempts within 5 minutes; header `Retry-After` | `Too many failed authentication attempts` |
+| 503 | The key store `data/api_keys.json` exists but cannot be read (keys fail closed; nothing is counted against the client, and key creation/revocation is refused until it is fixed or removed) | `API key store unavailable` |
+
+### Rate limiting
+
+- **API keys**: only failed attempts are throttled. A valid key always authenticates, even from a throttled address, so nobody can lock a key holder out by sending bad keys. Guessing is prevented by the key itself (a 256-bit random secret), not by the throttle, which only limits noise and log volume.
+- **Sign-in page**: 10 failed attempts per client within 5 minutes block further sign-ins from that client until the window passes, even with the right password (passwords can be weak). The block is per address, so someone on the same network can delay the owner's sign-in for that time.
+- Limits are kept in memory per client address and reset on restart.
+- **Client address behind a proxy**: uvicorn rewrites the client address from `X-Forwarded-For` when the connection comes from an address in `FORWARDED_ALLOW_IPS` (default `127.0.0.1`). With a reverse proxy on the same host that *appends* the real client address, limits are per real client. A proxy that passes a client-supplied `X-Forwarded-For` through unchanged lets clients choose their own address and evade the limit; configure the proxy to overwrite it. A proxy on another host is not trusted by default, so all its clients share one address. See #580.
+
+## Routes by area
+
+Scope is `read` for `GET`, `write` for other methods, unless marked **admin**. Collection files are
+addressed as `{filename}` (`main.json`); decks as `/decks/{name}?folder=<path>` (`main` is the root,
+nested folders as `Tournament/2026`). Every file and folder name is checked against path traversal
+(raw, URL-decoded and Unicode-normalized); invalid names give `400`.
+
+| Area | Routes |
+| --- | --- |
+| Collections | `GET/POST /collections`, `GET/PATCH /collections/{f}` (name, description), `DELETE /collections/{f}` (**admin**), `POST /collections/{f}/rename` (`new_name`, `display_name`), `GET /collections/{f}/export` (full JSON, `schema_version: 1`; `download=true` for a file) |
+| Cards and entries | `GET/POST /collections/{f}/cards`, `GET/PATCH/DELETE /collections/{f}/cards/{card_id}`, `PATCH /collections/{f}/entries` (`{entry, changes}`: condition, language, edition, storage, position, quantity, purchase price/date, market value; merges into a matching stack), `POST /collections/{f}/entries/move` (`{entry, to_storage, to_position, quantity}`), `POST /collections/{f}/batch` (`add`/`set`/`remove`/`edit`/`move`, up to 1000, all or nothing, one history operation) |
+| Storage | `GET/POST /collections/{f}/storage`, `GET/PATCH/DELETE /collections/{f}/storage/{name}` (a rename moves the cards; delete unassigns them or `remap_to`), `GET/POST /collections/{f}/storage/{name}/image` (JPEG/PNG/GIF/WebP as the multipart field `file` or the raw body, max 10 MB, else `413`; stored under a generated name; the replaced image is deleted) |
+| Decks | `GET /decks` (filters, `collection` for ownership), `GET /decks/tree`, `POST /decks`, `POST /decks/import` (`ydk` text or an `https://ygoprodeck.com/deck/...` `url`; redirects only within ygoprodeck.com, page max 2 MB), `GET/PUT /decks/{name}`, `DELETE /decks/{name}` (**admin**), `PATCH /decks/{name}/metadata`, `POST /decks/{name}/rename|move|duplicate`, `GET /decks/{name}/ownership?collection=`, `GET /decks/{name}/export?format=ydk|csv|json|cardmarket&scope=full|missing&collection=` |
+| Deck folders | `GET/POST/PATCH /deck-folders`, `POST /deck-folders/rename`, `DELETE /deck-folders?path=&mode=move_to_main|delete_contents` (**admin**) |
+| Settings | **admin** only: `GET /settings`, `PATCH /settings/app`, `PATCH /settings/scanner`. Only allow-listed, non-secret settings; credentials are never returned or accepted |
+| Catalog | `GET /db/cards`, `/db/cards/{id}`, `/db/sets`, `/db/sets/{code}`; `POST /db/import/card|set` (**admin**) |
+| Catalog administration | **admin** for changes: overlay (`GET/PUT /db/overlay`, `GET /db/overlay/summary`), migration (`GET /db/overlay/migration`, report, run, possible deletions), reviewed update (`POST /db/update/check`, `POST /db/update/apply`, `POST /db/update/undo`; reads `GET /db/update`, `GET /db/update/items`: read), `POST /db/refresh`, card/variant/set edits under `/db/cards` and `/db/sets/{prefix}`, `GET/PUT /banlists`, `POST /banlists/refresh`. Full table: [Catalog routes](#catalog-card-database-routes) |
+| History | `GET /history`, `/history/status`, `/history/{id}`, `/history/{id}/full` (see `docs/History.md`), `POST /history/legacy-import?dry_run=` (**admin**, legacy changelogs into history) |
+| Scan | `GET /scan/status`, `POST /scan`, `POST /scan/{scan_id}/commit` (see "Photo scan" below) |
+| Prices | `GET /prices/history`, `GET /prices/latest`, `POST /prices/points`, `POST /prices/points/batch` (see "Prices" below) |
+| Purchases | `GET/POST /purchases`, `GET /purchases/summary`, `GET /purchases/cards/{card_id}`, `GET/PUT/DELETE /purchases/{id}` (see "Purchases" below) |
+| Images | `GET /images/{filename}` (read: one file from `data/images`, name `<digits>[_high].jpg|png` only, else `400`; `404` if missing or not an image; `X-Image-Source` header when the sync knows its source), `GET /images/sync` (**admin**: status and last report), `POST /images/sync` (**admin**: `{dry_run: true, high_res, max_downloads, max_lookups, yugipedia, konami, wait}`; `202` in the background or the report with `wait`; `409` while one runs), `POST /images/sync/cancel` (**admin**). See `docs/Settings.md`, "Card images" |
+| Backup | **admin** only: `GET /backup/export?images=true|false&allow_pending_migration=false|true` (zip download; `409` while the catalog migration is not done, unless allowed), `POST /backup/restore?mode=replace|merge&dry_run=true|false` (the zip as the body; dry run by default). See `docs/Settings.md` |
+
+Every change is recorded in the history with the calling key as actor. A key's mutating request is one history batch: its correlation id is returned in the `X-OpenYuGi-Correlation-Id` response header (a client may propose one in the request header of the same name, 8–64 letters, digits, `-`, `_`; it is accepted only if no other key used it), so `GET /history?correlation_id=...` finds exactly that call's entries. Conflicts give `409`
+(name taken, nothing changed), missing things `404`. Values are checked: `language` is a code the
+UI knows (`EN`, `DE`, `FR`, `IT`, `ES`, `PT`, `JP`, `KR`, ...), `purchase_date` an ISO date
+(`2026-12-01`) or date-time, and copies can only be added to a storage location that exists;
+otherwise `422` with the reason (for a batch, prefixed by the operation's index).
+
+CSV exports guard against spreadsheet formula injection: a card name that starts with `=`, `+`, `-`
+or `@` gets a leading `'` (so `=HYPERLINK(...)` becomes `'=HYPERLINK(...)`). Strip it if you parse the CSV yourself;
+the JSON export is unchanged.
+
+A deck's `PUT` replaces its cards as sent; a page that has the same collection or deck open
+merges that change into its next save (see `docs/History.md`, "Concurrent edits").
+
+## Photo scan
+
+Identify a card from one photo with the same pipeline as the Scan page (card detection, OCR of name,
+set id and passcode, YOLO art match), then add the chosen printing.
+
+- `GET /scan/status` (read): `{"available", "missing", "message"}`. The scanner's dependencies
+  (OpenCV, PyTorch, EasyOCR, docTR, Ultralytics, langdetect) are optional; without them every `POST /scan`
+  answers `503` with this object instead of failing. When available it also reports `models_loaded`
+  and `art_index` (`ready`, `items`, `building`, `progress`). The status never loads the models: they
+  load on the first scan and unload after `OPENYUGI_SCANNER_IDLE_UNLOAD_SECONDS` (default 600) without
+  one. The art index is built in the background on the first scan and updated with new or changed
+  images (by file and mtime) at most every 10 minutes; until it is ready, scans still work from OCR,
+  without the art match, and each scan response says so in `art_index` (`ready`, `building`). An
+  artwork match alone proposes a card only when it is strong (similarity 0.60 or more); weaker
+  matches only support a card that the name, set code or passcode already found.
+- `POST /scan?rotation=0|90|180|270&max_candidates=5` (write): the photo as the multipart field
+  `file`, the raw body (`Content-Type: image/jpeg`), or JSON `{"image_base64": "..."}` (a `data:` URL
+  prefix is accepted). JPEG, PNG or WebP, at most 10 MB (`413`; as base64 the request body is capped,
+  so about 7.5 MB of image), at most 40 megapixels (`413`; read from the image header before any
+  decoding, so a small file that expands to a huge image is refused cheaply) and at least 64 px per
+  side (`422`); other types give `415`. One scan runs at a time, shared with the Scan page; a request
+  that waits longer than 60 s gets `503`, a scan over 120 s `504`.
+  The answer has `scan_id`, `card_detected`, `best` and up to `max_candidates` ranked `candidates`,
+  each with `rank`, `card_id`, `name`, `set_code`, `rarity`, `image_id`, `variant_id`, `language`,
+  `first_edition`, `score`, `confidence` (0 to 1) and `why` (the evidence: OCR'd name, set id,
+  passcode, art match). `confidence` is about the card's identity; same-art printings of one card
+  share it, and whether the printing is certain is given by `ambiguous`. A name read only
+  approximately (an OCR slip) is labelled "fuzzy name" in `why`, scores lower and, when another
+  real card name is just as close or no artwork confirms it, makes the scan `ambiguous`. Artwork
+  similarity below 0.75 is labelled "weak art similarity". It also has `overall_confidence`, `auto_accept`, `ambiguous`,
+  `review_reason`, the OCR text, `seconds`, `photo_stored: false` and `expires_in_seconds`.
+  Nothing is added to a collection.
+- `POST /scan/{scan_id}/commit` (write): `{"collection": "main.json", "rank": 1, "quantity": 1,
+  "condition": "Near Mint", "language": null, "first_edition": null, "storage_location": null}`
+  adds that candidate through the same code as `POST /collections/{f}/cards`. Language and edition
+  default to what the scan read. It is recorded in the history as one operation with source `scan`,
+  `via: api` and the key as actor. Unknown or expired `scan_id` gives `404`; a `rank` beyond the
+  candidates gives `400`; an invalid field (for example `condition`) gives `422` naming it.
+  Commits are idempotent per scan: repeating the same request (a retry after a timeout) returns the
+  first result with `"already_committed": true` and adds nothing; a different commit for an already
+  committed scan gets `409` (scan again to add another copy).
+
+Retention: the photo is never stored or logged. It is decoded in memory and dropped when the scan
+ends. (While a multipart request is parsed, the web server may buffer a part over 1 MB in an
+anonymous temporary file that is closed and removed with the request; send the raw body or base64
+to avoid that.) Only the scan's text result (candidates, OCR text) is kept, in memory, for 30
+minutes (at most 200 scans) so it can be committed, and it is gone on restart.
+
+Limits: works best with the whole card visible on a contrasting background. A tight crop is
+retried with an added border. A card whose edges are cut off by the photo is often not detected;
+send a wider shot.
+
+## Examples
+
+```bash
+export OPENYUGI=http://127.0.0.1:8080
+export KEY=oyk_...   # from Settings → API keys or the CLI
+
+# Who am I?
+curl -s -H "Authorization: Bearer $KEY" $OPENYUGI/api/v1/auth/me
+
+# Read (read scope)
+curl -s -H "Authorization: Bearer $KEY" $OPENYUGI/api/v1/collections
+curl -s -H "Authorization: Bearer $KEY" "$OPENYUGI/api/v1/db/cards?name=Blue-Eyes"
+
+# Create a collection and add a card (write scope)
+curl -s -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"name": "Binder"}' $OPENYUGI/api/v1/collections
+curl -s -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"card_id": 89631139, "set_code": "LOB-EN001", "rarity": "Ultra Rare", "quantity": 1}' \
+  $OPENYUGI/api/v1/collections/Binder.json/cards
+
+# Import a card from Yugipedia (admin scope)
+curl -s -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"url": "https://yugipedia.com/wiki/Blue-Eyes_White_Dragon"}' $OPENYUGI/api/v1/db/import/card
+
+# Create a deck, then check what is missing from a collection (write / read scope)
+curl -s -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"name": "Dragons", "folder": "Tournament/2026", "main": [89631139, 89631139]}' $OPENYUGI/api/v1/decks
+curl -s -H "Authorization: Bearer $KEY" \
+  "$OPENYUGI/api/v1/decks/Dragons/export?folder=Tournament/2026&format=cardmarket&scope=missing&collection=Binder.json"
+
+# Identify an agent's calls as MCP in the history log
+curl -s -H "Authorization: Bearer $KEY" -H "X-OpenYuGi-Source: mcp" $OPENYUGI/api/v1/collections
+```
+
+## Catalog (card database) routes
+
+Changes need `admin`; reads need `read`. All take `?language=en` (two letters, default `en`).
+Every change is kept in the catalog overlay so it survives database refreshes (see
+`docs/Catalog.md`) and is written to the history.
+
+| Method and path | Does |
+| --- | --- |
+| `GET /api/v1/db/overlay`, `GET /api/v1/db/overlay/summary` | The overlay document (for export/backups) and counts of local edits |
+| `PUT /api/v1/db/overlay` | Validate, replace and apply the overlay (e.g. from a backup) |
+| `GET /api/v1/db/overlay/migration` | One-time migration status (`pending`, `deferred`, `done`, `failed`) |
+| `GET /api/v1/db/overlay/migration/report` (admin) | What the migration kept, with items to review |
+| `POST /api/v1/db/overlay/migration` | Run the migration now (`503` while upstream is unreachable) |
+| `POST /api/v1/db/overlay/migration/possible-deletions` | Apply, dismiss or undo possible deletions from the report (`{"action": "apply", "ids": ["c:123"]}`) |
+| `DELETE /api/v1/db/cards/{id}/edits?part=fields` | Forget kept edits of a card (`fields`, `variants` or `all`; `variant_id=` for one variant); the next refresh restores upstream. `400` for custom cards |
+| `GET /api/v1/db/update` | Reviewed update: status and the counts of the last dry-run report (read) |
+| `POST /api/v1/db/update/check` | Fetch Yugipedia and YGOPRODeck (cached, resumable) and write a dry-run report; changes nothing. `{"languages", "refresh", "max_requests", "released_only", "wait"}`; `409` while one runs. See [Catalog.md](Catalog.md#reviewed-update-yugipedia-and-ygoprodeck) |
+| `GET /api/v1/db/update/items` | Report rows: `kind=items` (proposed), `conflicts`, `unreleased`, `local`, `not_importable` (unknown rarity); `category=`, `language=`, `rarity=`, `suspicious=`, `limit`, `offset` (read) |
+| `POST /api/v1/db/update/apply` | Apply report items as local catalog edits (overlay, history): `ids`, or `categories`, or the preselected ones; `include_flagged`; `safe_only` (only safe items); default `dry_run: true`. Items changed since the check and unknown rarities are never applied. Returns `undo_id` |
+| `POST /api/v1/db/update/undo` | Undo an apply (`{"apply_id"}`, default the last): values back, added cards and printings removed; cards changed since are `kept`. `404` if nothing to undo |
+| `GET /api/v1/db/duplicates` | Passcodes listed more than once (`language=`): copies, differences, printings, merged card (read) |
+| `POST /api/v1/db/duplicates/merge` | Merge them into one card each (`{"language", "ids", "dry_run"}`, default dry run); see [Catalog.md](Catalog.md#duplicate-passcodes) |
+| `POST /api/v1/db/duplicates/undo` | Undo a merge (`{"language", "merge_id"}`, default the last) |
+| `POST /api/v1/db/refresh` | Advanced: the old raw download (`{"language": "en"}`), not reviewed; local edits are re-applied; `409` if the overlay file is damaged. Prefer `/db/update` |
+| `POST /api/v1/db/cards` | Add a custom card (`name`, `type`, optional `id`, text and stats) |
+| `PATCH /api/v1/db/cards/{id}` | Edit card fields (`name`, `desc`, `atk`, `def`, `level`, `archetype`, ...) |
+| `DELETE /api/v1/db/cards/{id}` | Delete a card (stays deleted after refreshes) |
+| `POST /api/v1/db/cards/{id}/variants` | Add a variant (`set_code`, `set_rarity`, optional `set_name`, `image_id`) |
+| `PATCH /api/v1/db/cards/{id}/variants/{variant_id}` | Edit a variant (`set_code`, `set_rarity`, `image_id`, `cardmarket_url`); `409` if it would duplicate another printing |
+| `DELETE /api/v1/db/cards/{id}/variants/{variant_id}` | Delete a variant |
+| `POST /api/v1/db/sets/{prefix}/rename` | Rename a set prefix (`{"new_prefix": "LOB2"}`); `409` if it would duplicate printings |
+| `POST /api/v1/db/sets/{prefix}/rarities` | Add a rarity to every card of a set (`{"rarity": "Starlight Rare"}`) |
+| `DELETE /api/v1/db/sets/{prefix}` | Delete every variant of a set |
+| `POST /api/v1/db/import/card`, `POST /api/v1/db/import/set` | Import from Yugipedia (`{"url": ...}`) |
+| `GET /api/v1/banlists`, `GET /api/v1/banlists/{name}` | Banlist names and one banlist |
+| `PUT /api/v1/banlists/{name}` | Create or replace a banlist (`{"cards": {"<id>": "Forbidden"}, "date"?, "type"?, "max_points"?}`) |
+| `POST /api/v1/banlists/refresh` | Download the TCG, OCG, Goat and Genesys banlists again |
+
+```bash
+curl -s -X PATCH -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"desc": "Corrected text"}' $OPENYUGI/api/v1/db/cards/46986414
+```
+
+The full list of routes, request bodies and responses is in `/api/docs`.
+
+## Prices (`/api/v1/prices`)
+
+Price history keeps every price as a point with its **source**, **currency**, **price type** and **date**, optionally narrowed to condition, language and edition. Subjects are a printing (`variant`: `card_id` + `variant_id`), a whole card (`card`), a set product (`set`: `set_code` + `product`, e.g. `booster-box`) or a sealed product (`product`: `name`).
+
+- `GET /prices/history?card_id=…|variant_id=…|set_code=…|product=…` (read): matching series with their points; filter further with `source`, `currency`, `price_type`, `kind`, `since`, `until`.
+- `GET /prices/latest?…` (read): the newest point of each matching series.
+- `POST /prices/points` (write): one point; invalid points return 422.
+- `POST /prices/points/batch` (write): up to 5000 points; invalid ones are listed in `rejected`, the rest are stored.
+
+Validation: price positive and at most 1,000,000; currency from a fixed list (EUR, USD, GBP, CHF, JPY, …); date not in the future; source is a known source (`manual`, `cardmarket-priceguide`, `cardmarket-chart`, `cardmarket-offer`, `cardmarket-purchase`, `purchase`, `ygoprodeck-cardmarket`, `ygoprodeck-tcgplayer`, `ygoprodeck-setprice`, `legacy-daily`) or `agent:<name>` for agents. A point more than 5× above or below the series' nearest earlier value (or the nearest later one if there is none) is stored with `"flag": "outlier"` and its index is returned in `outliers`. One value is kept per series and timestamp: writing the same date again replaces it.
+
+```bash
+# An agent records a price it found (write scope)
+curl -s -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d '{
+  "subject": {"kind": "variant", "card_id": "89631139", "variant_id": "<variant id>"},
+  "source": "agent:price-scout", "currency": "EUR", "price_type": "low", "price": 12.5,
+  "observed_at": "2026-12-18", "condition": "Near Mint", "source_url": "https://…"}' \
+  $OPENYUGI/api/v1/prices/points
+```
+
+The value screens (collection value, card view, dashboard) show the newest **EUR market** value per printing from any market source: Cardmarket price guide and chart, `manual`, `agent:*` points, the legacy daily prices and, on days without another value, the lowest Cardmarket offer. YGOPRODeck's Cardmarket price is card-level: it is stored on the card, never on its printings, and is shown for a printing only when that printing has no EUR market price of its own (the tooltip then says "card-level"). Purchase prices and non-EUR prices never feed them. Hovering a card's Cardmarket price shows its source and date.
+
+Storage: `data/prices/price_history.json`. The legacy `daily_card_pricing.json` and `cardmarket_offers_pricing.json` are imported into it on start (as sources `legacy-daily` and `cardmarket-offer`, EUR) and left on disk unchanged. Each file's hash is kept in `migrated_from`: a legacy file that appears or changes later (for example after copying data from another machine) is imported again, adding only points that are not stored yet. A broken legacy file is logged and skipped.
+
+## Purchases (`/api/v1/purchases`)
+
+- `GET /purchases` (read): orders, newest first, plus totals; filters `platform`, `seller`, `since`, `until`, `card_id`, `q`.
+- `GET /purchases/summary`, `GET /purchases/{id}`, `GET /purchases/cards/{card_id}?variant_id=…` (purchase history and cost basis).
+- `POST /purchases` (write): record an order; 409 when the platform's order id was already recorded (`?allow_duplicate=true` overrides; orders whose import was undone are ignored). Card items with a price and an order date also become `purchase` price points. An item's `collection` must name an existing collection (422 otherwise); `condition` and `language` use the collection API's values. Recording an order adds no cards: an item is linked for `remove_cards` only when it is sent with `"added_to_collection": true` (the caller added those cards itself).
+- `PUT /purchases/{id}` (write): replace an order's fields.
+- `DELETE /purchases/{id}?remove_cards=true|false` (write): `remove_cards` is required. `true` also removes the cards the order added to its collections; `false` keeps them. Orders whose import was undone (`"status": "undone"`) never remove cards. The order's purchase price points are removed with it.
+
+Storage: `data/purchases/purchases.json`.

@@ -17,6 +17,7 @@ It is built for both **players** and **collectors**. Player-oriented views conso
 - [🖥️ Using the application](#️-using-the-application)
 - [📷 The card scanner](#-the-card-scanner)
 - [💾 Local data, backups, and offline use](#-local-data-backups-and-offline-use)
+- [🤖 Agents (MCP server)](#-agents-mcp-server)
 - [🔒 Configuration and security](#-configuration-and-security)
 - [🏗️ Architecture](#️-architecture)
 - [🛠️ Development](#️-development)
@@ -312,13 +313,51 @@ This structure is what lets OpenYuGi keep alternate artworks distinct for collec
 
 > ⚠️ Do not edit a collection file while OpenYuGi is running; the next application save may overwrite the external change.
 
+## 🤖 Agents (MCP server)
+
+OpenYuGi ships an [MCP](https://modelcontextprotocol.io) server so AI agents such as Claude Code and Claude Desktop can search the catalog, manage collections, storage and decks, and query the history. It calls the REST API with an API key, so the key's scope applies and every change appears in **History** under the key's name with source `mcp`. Full tool list and details: **[MCP server](docs/MCP.md)**.
+
+1. Install the MCP package into OpenYuGi's environment: `pip install -r requirements-mcp.txt`. It is optional, so app builds stay lean.
+2. Create a key in **Settings → API keys**: scope `write` for collections and decks, `admin` for catalog changes, settings and backups.
+3. Connect a client. The server runs from your OpenYuGi folder with its Python environment.
+
+**Claude Code**:
+
+```bash
+claude mcp add openyugi --env PYTHONPATH=/path/to/OpenYuGi --env OPENYUGI_URL=http://127.0.0.1:8080 \
+  --env OPENYUGI_API_KEY=oyk_your_key_here -- /path/to/OpenYuGi/venv/bin/python -m src.mcp
+```
+
+**Claude Desktop**, in `claude_desktop_config.json` (Settings → Developer → Edit Config):
+
+```json
+{
+  "mcpServers": {
+    "openyugi": {
+      "command": "/path/to/OpenYuGi/venv/bin/python",
+      "args": ["-m", "src.mcp"],
+      "env": {
+        "PYTHONPATH": "/path/to/OpenYuGi",
+        "OPENYUGI_URL": "http://127.0.0.1:8080",
+        "OPENYUGI_API_KEY": "oyk_your_key_here"
+      }
+    }
+  }
+}
+```
+
+Replace the placeholder key. The config file holds the key, so keep it private, and revoke the key in Settings if it leaks.
+
+The MCP server writes no files by default. To let `backup_export` save backups itself, set `OPENYUGI_MCP_OUTPUT_DIR` to an existing folder in the same `env` block. It writes only inside that folder and never overwrites a file unless asked.
+
 ## 🔒 Configuration and security
 
-OpenYuGi uses a single local account and session-based authentication. UI pages, API routes, debug routes, and application data routes are all protected by the authentication middleware.
+OpenYuGi uses a single local account and session-based authentication. UI pages, API routes, debug routes, and application data routes are all protected by the authentication middleware. Scripts and agents can call the `/api/v1` API with named, scoped API keys (`read`, `write`, `admin`) created in **Settings → API keys** or with `python -m src.cli api-key create`; see **[REST API](docs/API.md)**.
 
 - Default credentials are `admin` / `admin` — **change them first thing.**
 - Passwords are stored as salted scrypt hashes in `config.json`, never as plaintext.
 - Changing credentials invalidates existing authenticated sessions.
+- API keys are stored only as salted hashes in `data/api_keys.json` and shown once at creation; repeated failed sign-ins or key attempts are rate-limited.
 - `data/.storage_secret` signs sessions and is created with restrictive file permissions where the platform supports them.
 - OpenYuGi does not configure TLS. If you expose it beyond localhost, place it behind a correctly configured HTTPS reverse proxy and restrict network access.
 
@@ -330,7 +369,9 @@ OpenYuGi uses a single local account and session-based authentication. UI pages,
 | `OPENYUGI_ADMIN_PASSWORD_HASH` | Override the configured Werkzeug-compatible password hash |
 | `OPENYUGI_STORAGE_SECRET` | Provide a stable session secret of at least 32 characters |
 | `OPENYUGI_SECURE_COOKIES` | Set to `1`, `true`, or `yes` when serving exclusively through HTTPS |
+| `OPENYUGI_OVERLAY_MIGRATION` | Set to `defer` to skip the one-time catalog overlay migration at startup (small servers); see `docs/Catalog.md` |
 | `OPENYUGI_ENABLE_DEBUG_STATIC` | Expose the local `debug/` directory at `/debug`; use only for controlled debugging |
+| `OPENYUGI_SCANNER_IDLE_UNLOAD_SECONDS` | Unload the photo scanner's models after this many seconds without a scan (default `600`; `0` keeps them loaded) |
 
 The local-first model keeps collection data on your machine, but some actions intentionally contact external services, including YGOPRODeck, Yugipedia, Cardmarket pages, and banlist sources. OpenYuGi does not pretend stale data is current just to stay offline.
 
@@ -471,6 +512,8 @@ The README is the front door; these guides are the rooms. 🚪
 | Guide | Scope |
 | --- | --- |
 | [Documentation home](docs/Home.md) | Short index of feature documentation |
+| [REST API](docs/API.md) | API keys, scopes, actor context, errors, and curl examples for `/api/v1` |
+| [MCP server](docs/MCP.md) | Connecting agents (Claude Code, Claude Desktop), tools, safety |
 | [Architecture & Data Model](docs/Architecture.md) | Stack, implementation rules, transaction flow, API, and the on-disk data model |
 | [Dashboard](docs/Dashboard.md) | Metrics, charts, collection selection, and navigation |
 | [Collection](docs/Collection.md) | Inventory views, filtering, values, and entry editing |
@@ -482,6 +525,7 @@ The README is the front door; these guides are the rooms. 🚪
 | [Database Editor](docs/DBEditor.md) | Local metadata and custom card/set maintenance |
 | [Card Scanning](docs/CardScanning.md) | Scanner workflow, Debug Lab, and pipeline details |
 | [Settings](docs/Settings.md) | Preferences and data downloads |
+| [History](docs/History.md) | Audit log of every change, its filters and API |
 | [FAQ and troubleshooting](docs/FAQ_Troubleshooting.md) | Additional operating and scanner help |
 | [Cross-platform beginner tutorial](docs/Cross%E2%80%91Platform%20Beginner%20Tutorial%20to%20Run%20Yu%E2%80%91Gi%E2%80%91Oh%E2%80%91Card%E2%80%91Tracker%20on%20Windows%2C%20macOS%2C%20and%20Ubuntu%20Using%20Conda.md) | Detailed Conda setup on Windows, macOS, and Ubuntu |
 

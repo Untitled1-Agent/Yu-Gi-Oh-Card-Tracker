@@ -15,6 +15,7 @@ from src.ui.layout import create_layout
 from src.ui.dashboard import dashboard_page
 from src.ui.collection import collection_page
 from src.ui.deck_builder import deck_builder_page
+from src.ui.playtest import playtest_page
 from src.ui.import_tools import import_tools_page
 from src.ui.browse_sets import browse_sets_page
 from src.ui.bulk_add import bulk_add_page
@@ -23,12 +24,41 @@ from src.ui.db_editor import db_editor_page
 from src.ui.storage import storage_page
 from src.ui.auth import complete_login_callback, login_page
 from src.ui.settings import settings_page
+from src.ui.history import history_page
+from src.ui.purchases import purchases_page
+from src.core.audit import audit
 from src.ui.theme import install_global_styles
 from src.api.routes import router as api_router
+from src.api.auth_routes import router as api_auth_router
+from src.api.backup_routes import router as api_backup_router
+from src.api.docs import build_docs_router
 from src.services.auth_middleware import AuthenticationMiddleware
 from src.services.auth_service import get_storage_secret
 
 app.include_router(api_router)
+app.include_router(api_auth_router)
+app.include_router(api_backup_router)
+app.include_router(build_docs_router([api_router, api_auth_router, api_backup_router]))
+# Write any history entries that were spooled because a previous write failed.
+app.on_startup(audit.recover)
+
+
+def _migrate_scanner_timestamps() -> None:
+    import threading
+    from src.core.persistence import persistence
+    from src.services.scan_timestamp_migration import migrate_all
+
+    threading.Thread(target=migrate_all, args=(persistence,), name="scan-timestamp-migration", daemon=True).start()
+
+
+# #573: move scanner timestamps out of purchase_date once (idempotent, audited, off the event loop).
+app.on_startup(_migrate_scanner_timestamps)
+# Keep retrying them in the background (every 60 s while any are waiting).
+app.on_startup(audit.start_retry_worker)
+# One-time: move catalog edits made before the overlay existed into it (retries while offline).
+from src.services.ygo_api import ygo_service as _ygo_service
+app.on_startup(_ygo_service.start_overlay_migration)
+app.on_shutdown(audit.stop_retry_worker)
 app.add_middleware(AuthenticationMiddleware)
 install_global_styles()
 
@@ -53,16 +83,39 @@ def collection():
     create_layout(collection_page)
 
 @ui.page('/storage')
-def storage():
-    create_layout(storage_page)
+def storage(request: Request):
+    create_layout(
+        lambda: storage_page(
+            initial_location=request.query_params.get('location'),
+            initial_position=request.query_params.get('position'),
+            initial_collection=request.query_params.get('collection'),
+        )
+    )
 
 @ui.page('/sets')
 def sets():
     create_layout(browse_sets_page)
 
 @ui.page('/decks')
-def decks():
-    create_layout(deck_builder_page)
+def decks(request: Request):
+    create_layout(
+        lambda: deck_builder_page(
+            initial_deck=request.query_params.get('deck'),
+            initial_group=request.query_params.get('group') or request.query_params.get('folder'),
+            initial_view=request.query_params.get('view'),
+        )
+    )
+
+@ui.page('/playtest')
+def playtest(request: Request):
+    create_layout(
+        lambda: playtest_page(
+            initial_p1=request.query_params.get('p1'),
+            initial_p1_group=request.query_params.get('p1_group'),
+            initial_p2=request.query_params.get('p2'),
+            initial_p2_group=request.query_params.get('p2_group'),
+        )
+    )
 
 @ui.page('/bulk_add')
 def bulk_add():
@@ -83,6 +136,15 @@ def db_editor():
 @ui.page('/settings')
 def settings():
     create_layout(settings_page)
+
+@ui.page('/purchases')
+def purchases(request: Request):
+    order_id = request.query_params.get('order')
+    create_layout(lambda: purchases_page(order_id))
+
+@ui.page('/history')
+def history(request: Request):
+    create_layout(lambda: history_page(dict(request.query_params)))
 
 # Serve images
 os.makedirs('data/images', exist_ok=True)

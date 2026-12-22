@@ -7,6 +7,7 @@ from src.ui.components.single_card_view import SingleCardView
 from src.ui.theme import page_header, TILE_GRID_COLUMNS
 from src.ui.collection import build_collector_rows, CollectorRow, CardViewModel, CARD_GRID_COLUMNS
 from src.core.persistence import persistence
+from src.ui.save_conflict import save_collection_from_ui
 from src.core.utils import transform_set_code, normalize_set_code
 import asyncio
 import logging
@@ -287,7 +288,7 @@ class BrowseSetsPage:
 
         try:
             CollectionEditor.apply_change(col, c, set_code, rarity, language, quantity, condition, first_edition, image_id, variant_id, mode, **kwargs)
-            await run.io_bound(persistence.save_collection, col, self.state['selected_collection_file'])
+            await save_collection_from_ui(col, self.state['selected_collection_file'])
 
             # Refresh Details
             # If we are in detail view, we likely want to reload the set details to update counts
@@ -1000,16 +1001,16 @@ class BrowseSetsPage:
     @ui.refreshable
     def render_filter_row(self):
         # Filter Row: Sliders
-        with ui.row().classes('w-full items-start gap-8'):
+        with ui.row().classes('w-full items-start gap-4 md:gap-8'):
             # Date Slider
-            with ui.column().classes('gap-1 flex-grow'):
+            with ui.column().classes('gap-1 flex-grow min-w-[240px]'):
                 ui.label('Release Date').classes('text-xs text-gray-400')
                 with ui.row().classes('w-full items-center gap-2'):
-                    date_min_input = ui.input(placeholder='YYYY-MM').classes('w-28').props('dense borderless dark')
+                    date_min_input = ui.input(placeholder='YYYY-MM').classes('w-16 md:w-28').props('dense borderless dark')
                     date_slider = ui.range(min=self.state['slider_min_date'],
                                             max=self.state['slider_max_date'],
                                             step=1).classes('col-grow').props('label=false color=secondary')
-                    date_max_input = ui.input(placeholder='YYYY-MM').classes('w-28').props('dense borderless dark')
+                    date_max_input = ui.input(placeholder='YYYY-MM').classes('w-16 md:w-28').props('dense borderless dark')
 
                     # Init
                     date_min_input.value = self.int_to_date_str(self.state['filter_date_range']['min'])
@@ -1066,8 +1067,8 @@ class BrowseSetsPage:
                     date_min_input.on('change', on_date_input_change)
                     date_max_input.on('change', on_date_input_change)
 
-            # Count Slider
-            with ui.column().classes('gap-1 w-1/3'):
+            # Count Slider (full width on phones, where a third left no room for the slider)
+            with ui.column().classes('gap-1 w-full md:w-1/3'):
                 ui.label('Card Count').classes('text-xs text-gray-400')
                 with ui.row().classes('w-full items-center gap-2'):
                     count_min_input = ui.number().classes('w-16').props('dense borderless dark')

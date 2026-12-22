@@ -1,9 +1,20 @@
 from nicegui import ui, run
-from src.services.storage import storage_service
+from src.core.audit import audited
+from src.services.storage import (
+    storage_service,
+    parse_binder_position,
+    format_binder_position,
+    position_sort_key,
+)
+from src.services.search_service import SearchService, search_service
 from src.services.ygo_api import ygo_service, ApiCard
 from src.services.image_manager import image_manager
 from src.services.collection_editor import CollectionEditor
 from src.core.persistence import persistence
+from src.ui.save_conflict import save_collection_from_ui, undo_collection_from_ui, error_text
+from src.services.undo_service import revert_quantity
+from src.core.save_merge import SaveConflictError
+from src.services.pending_changelog import PendingChangelog
 from src.core.changelog_manager import changelog_manager
 from src.core.config import config_manager
 from src.ui.components.filter_pane import FilterPane
@@ -32,6 +43,7 @@ class StorageRow:
     image_id: Optional[int] = None
     variant_id: Optional[str] = None
     storage_location: Optional[str] = None
+    storage_position: Optional[str] = None
 
 class StorageDialog:
     def __init__(self, on_save: Callable):
@@ -130,6 +142,38 @@ class StorageDialog:
                 # Description
                 self.desc_input = ui.textarea('Description').classes('w-full').props('rows=2')
 
+                # Optional Layout Configuration (Q1 approved: optional per storage, default off)
+                ui.separator()
+                ui.label('Optional Physical Layout').classes('text-sm font-semibold text-gray-300')
+                layout_opts = {
+                    'none': 'None (Simple list/grid)',
+                    'binder': 'Binder Grid (Pages × Rows × Cols)',
+                    'box': 'Bulk Box (Named Dividers)',
+                }
+                self.layout_select = ui.select(layout_opts, label='Layout Type', value='none').classes('w-full')
+
+                self.binder_layout_container = ui.row().classes('w-full gap-2')
+                with self.binder_layout_container:
+                    self.pages_input = ui.number('Pages', value=20, min=1, max=200, step=1).classes('flex-1')
+                    self.rows_input = ui.number('Rows', value=3, min=1, max=8, step=1).classes('flex-1')
+                    self.cols_input = ui.number('Cols', value=3, min=1, max=8, step=1).classes('flex-1')
+
+                self.box_layout_container = ui.column().classes('w-full')
+                with self.box_layout_container:
+                    self.dividers_input = ui.input(
+                        'Dividers (comma-separated)',
+                        placeholder='e.g. Handtraps, Staples, Monsters, Spells'
+                    ).classes('w-full')
+
+                def _update_layout_visibility(layout_val):
+                    if isinstance(layout_val, dict) and 'value' in layout_val:
+                        layout_val = layout_val['value']
+                    self.binder_layout_container.set_visibility(layout_val == 'binder')
+                    self.box_layout_container.set_visibility(layout_val == 'box')
+
+                self.layout_select.on_value_change(lambda e: _update_layout_visibility(e.value if hasattr(e, 'value') else e))
+                _update_layout_visibility('none')
+
                 # Image Upload
                 ui.label('Image').classes('text-sm text-gray-500')
 
@@ -168,6 +212,15 @@ class StorageDialog:
         self.desc_input.value = self.current_data.get('description', '')
         self.set_select.value = self.current_data.get('set_code')
 
+        layout_type = self.current_data.get('layout_type') or 'none'
+        self.layout_select.value = layout_type
+        self.pages_input.value = self.current_data.get('pages') or 20
+        self.rows_input.value = self.current_data.get('rows') or 3
+        self.cols_input.value = self.current_data.get('cols') or 3
+        self.dividers_input.value = ', '.join(self.current_data.get('dividers') or [])
+        self.binder_layout_container.set_visibility(layout_type == 'binder')
+        self.box_layout_container.set_visibility(layout_type == 'box')
+
         # Visibility
         self.set_select_container.set_visibility(self.type_select.value == 'Sealed Product')
 
@@ -193,13 +246,24 @@ class StorageDialog:
         type_val = self.type_select.value
         set_code = self.set_select.value if type_val == 'Sealed Product' else None
         desc = self.desc_input.value
+        layout_type = self.layout_select.value or 'none'
+        pages = int(self.pages_input.value) if layout_type == 'binder' and self.pages_input.value else None
+        rows = int(self.rows_input.value) if layout_type == 'binder' and self.rows_input.value else None
+        cols = int(self.cols_input.value) if layout_type == 'binder' and self.cols_input.value else None
+        raw_divs = self.dividers_input.value or ''
+        dividers = [d.strip() for d in raw_divs.split(',') if d.strip()] if layout_type == 'box' else []
 
         data = {
             'name': name,
             'type': type_val,
             'description': desc,
             'set_code': set_code,
-            'image_path': self.uploaded_image_path
+            'image_path': self.uploaded_image_path,
+            'layout_type': layout_type,
+            'pages': pages,
+            'rows': rows,
+            'cols': cols,
+            'dividers': dividers,
         }
 
         await self.on_save(self.current_data.get('name'), data)
@@ -207,14 +271,26 @@ class StorageDialog:
 
 
 class StoragePage:
-    def __init__(self):
+    def __init__(
+        self,
+        initial_location: Optional[str] = None,
+        initial_position: Optional[str] = None,
+        initial_collection: Optional[str] = None,
+    ):
         # Load persisted UI state
         saved_state = persistence.load_ui_state()
+
+        self._initial_location = initial_location
+        self._initial_position = initial_position
 
         self.state = {
             'view': 'gallery', # gallery, detail
             'current_storage': None, # Storage dict
             'storages': [],
+            'detail_view_mode': 'grid', # grid or binder
+            'binder_page': 1,
+            'highlighted_position': initial_position,
+            'selected_divider': None, # None = All, '__UNASSIGNED__' = no divider, else divider label
 
             'rows': [],
             'filtered_rows': [],
@@ -270,7 +346,9 @@ class StoragePage:
         files = persistence.list_collections()
         saved_file = saved_state.get('storage_selected_file')
 
-        if saved_file and saved_file in files:
+        if initial_collection and initial_collection in files:
+            self.state['selected_collection_file'] = initial_collection
+        elif saved_file and saved_file in files:
             self.state['selected_collection_file'] = saved_file
         elif files:
             self.state['selected_collection_file'] = files[0]
@@ -282,6 +360,8 @@ class StoragePage:
         self.storage_dialog = StorageDialog(self.on_storage_save)
         self.save_lock = asyncio.Lock()
         self.save_task = None
+        # Undo entries are written only after the change is saved (#600).
+        self.pending_log = PendingChangelog(changelog_manager)
 
     async def load_data(self):
         if self.state['selected_collection_file']:
@@ -308,6 +388,16 @@ class StoragePage:
 
         self.sort_storages()
 
+        # Handle deep-link navigation from clickable storage chips (e.g. /storage?location=...&position=...)
+        if self._initial_location:
+            target_loc = self._initial_location
+            target_pos = self._initial_position
+            self._initial_location = None
+            matched = storage_service.get_storage(self.state['current_collection'], target_loc)
+            if matched:
+                await self.open_storage(matched, focus_position=target_pos)
+                return
+
         if self.state['view'] == 'gallery':
             self.render_content.refresh()
         elif self.state['view'] == 'detail':
@@ -328,7 +418,8 @@ class StoragePage:
         """Internal method to perform the save with locking."""
         if self.state['current_collection'] and self.state['selected_collection_file']:
             async with self.save_lock:
-                await run.io_bound(persistence.save_collection, self.state['current_collection'], self.state['selected_collection_file'])
+                await save_collection_from_ui(self.state['current_collection'], self.state['selected_collection_file'],
+                                              self.pending_log)
                 logger.info(f"Saved collection {self.state['selected_collection_file']}")
 
     def schedule_save(self):
@@ -336,15 +427,24 @@ class StoragePage:
         if self.save_task:
             self.save_task.cancel()
 
+        try:
+            client = ui.context.client
+        except RuntimeError:
+            client = None
+
         async def delayed_save():
             try:
                 await asyncio.sleep(2.0)
-                await self._perform_save()
+                if client is not None:  # keep the page so a conflict dialog can be shown
+                    with client:
+                        await self._perform_save()
+                else:
+                    await self._perform_save()
             except asyncio.CancelledError:
                 pass
             except Exception as e:
                 logger.error(f"Error in debounced save: {e}")
-                ui.notify(f"Auto-save failed: {e}", type='negative')
+                ui.notify(f"Auto-save failed: {error_text(e)}", type='negative')
             finally:
                 self.save_task = None
 
@@ -366,20 +466,31 @@ class StoragePage:
         if original_name:
             # Update
             success = storage_service.update_storage(
-                col, original_name, data['name'], data['type'], data['description'], data['image_path'], data['set_code']
+                col,
+                original_name,
+                data['name'],
+                data['type'],
+                data['description'],
+                data['image_path'],
+                data['set_code'],
+                layout_type=data.get('layout_type', 'none'),
+                pages=data.get('pages'),
+                rows=data.get('rows'),
+                cols=data.get('cols'),
+                dividers=data.get('dividers'),
             )
             if success:
-                ui.notify('Storage updated', type='positive')
-
                 # Handle Rename: Update internal card references
+                modified = False
                 if original_name != data['name']:
                     logger.info(f"Storage renamed from {original_name} to {data['name']}. Updating collection entries...")
                     modified = CollectionEditor.rename_storage_location(col, original_name, data['name'])
-                    if modified:
-                        ui.notify(f"Updated card references for rename.", type='positive')
 
-                # Save Collection
+                # Save Collection (asks on a conflicting change made elsewhere, #585)
                 await self.save_immediately()
+                ui.notify('Storage updated', type='positive')
+                if modified:
+                    ui.notify("Updated card references for rename.", type='positive')
 
                 # Update current_storage reference
                 if self.state['current_storage'] and self.state['current_storage']['name'] == original_name:
@@ -387,7 +498,17 @@ class StoragePage:
         else:
             # Create
             success = storage_service.add_storage(
-                col, data['name'], data['type'], data['description'], data['image_path'], data['set_code']
+                col,
+                data['name'],
+                data['type'],
+                data['description'],
+                data['image_path'],
+                data['set_code'],
+                layout_type=data.get('layout_type', 'none'),
+                pages=data.get('pages'),
+                rows=data.get('rows'),
+                cols=data.get('cols'),
+                dividers=data.get('dividers'),
             )
             if success:
                 await self.save_immediately()
@@ -462,7 +583,8 @@ class StoragePage:
                         first_edition=e.first_edition,
                         image_id=v.image_id,
                         variant_id=v.variant_id,
-                        storage_location=e.storage_location
+                        storage_location=e.storage_location,
+                        storage_position=e.storage_position
                     ))
 
         self.state['available_sets'] = sorted([s for s in sets if s])
@@ -494,9 +616,45 @@ class StoragePage:
     async def apply_filters(self, reset_page: bool = True):
         res = list(self.state['rows'])
 
-        txt = self.state['search_text'].lower()
+        # Box divider filter (when viewing a box layout in storage)
+        selected_div = self.state.get('selected_divider')
+        if selected_div and self.state.get('in_storage_only'):
+            if selected_div == '__UNASSIGNED__':
+                res = [r for r in res if not r.storage_position]
+            else:
+                target_norm = selected_div.strip().lower()
+                prefixed_norm = f"div: {target_norm}"
+                res = [
+                    r for r in res
+                    if r.storage_position and r.storage_position.strip().lower() in (target_norm, prefixed_norm)
+                ]
+
+        txt = (self.state['search_text'] or '').strip()
+        search_scores: Dict[int, float] = {}
         if txt:
-            res = [r for r in res if txt in r.api_card.name.lower() or txt in r.set_code.lower()]
+            lang_code = (config_manager.get_language() or 'en').lower()
+            search_service.sync_from_ygo_service(ygo_service, primary_language=lang_code)
+            row_ids = {r.api_card.id for r in res}
+            if row_ids and row_ids.issubset(search_service._cards_by_id.keys()):
+                active_search = search_service
+            else:
+                active_search = SearchService()
+                unique_cards = list({r.api_card.id: r.api_card for r in res}.values())
+                active_search.build_index(unique_cards, primary_language=lang_code)
+
+            search_scores = active_search.search_card_scores(
+                txt,
+                collection=self.state.get('current_collection'),
+                include_description=True,
+                primary_language=lang_code,
+            )
+            txt_lower = txt.lower()
+            res = [
+                r for r in res
+                if r.api_card.id in search_scores
+                or txt_lower in (r.set_code or '').lower()
+                or txt_lower in (r.storage_position or '').lower()
+            ]
 
         if self.state['filter_rarity']:
              res = [r for r in res if r.rarity.lower() == self.state['filter_rarity'].lower()]
@@ -583,7 +741,12 @@ class StoragePage:
         desc = self.state['storage_detail_sort_desc']
 
         if key == 'Name':
-            res.sort(key=lambda x: x.api_card.name, reverse=desc)
+            if search_scores and not desc:
+                res.sort(key=lambda x: (-search_scores.get(x.api_card.id, 0.0), x.api_card.name))
+            else:
+                res.sort(key=lambda x: x.api_card.name, reverse=desc)
+        elif key == 'Position':
+            res.sort(key=lambda x: (position_sort_key(x.storage_position), x.api_card.name), reverse=desc)
         elif key == 'ATK':
             res.sort(key=lambda x: (x.api_card.atk or -1), reverse=desc)
         elif key == 'DEF':
@@ -627,16 +790,150 @@ class StoragePage:
 
         self.state['storages'].sort(key=get_sort_key, reverse=desc)
 
-    async def open_storage(self, storage):
+    async def open_storage(self, storage, focus_position: Optional[str] = None):
         self.state['current_storage'] = storage
         self.state['view'] = 'detail'
+        self.state['highlighted_position'] = focus_position
+        self.state['selected_divider'] = None
+
+        layout_type = (storage.get('layout_type') or 'none') if isinstance(storage, dict) else 'none'
+        if layout_type == 'binder':
+            self.state['detail_view_mode'] = 'binder'
+            parsed = parse_binder_position(focus_position)
+            self.state['binder_page'] = parsed[0] if parsed else 1
+        else:
+            self.state['detail_view_mode'] = 'grid'
+            self.state['binder_page'] = 1
+            if layout_type == 'box' and focus_position:
+                div_clean = focus_position.strip()
+                if div_clean.lower().startswith('div:'):
+                    div_clean = div_clean[4:].strip()
+                if div_clean:
+                    self.state['selected_divider'] = div_clean
+
         await self.load_detail_rows()
         self.render_content.refresh()
 
     async def back_to_gallery(self):
         self.state['view'] = 'gallery'
         self.state['current_storage'] = None
+        self.state['highlighted_position'] = None
+        self.state['selected_divider'] = None
         self.render_content.refresh()
+
+    def open_delete_storage_dialog(self, storage):
+        col = self.state['current_collection']
+        if not col or not storage:
+            return
+        storage_name = storage['name']
+        other_storages = {None: 'Leave Unassigned'}
+        for s in col.storage_definitions:
+            if s.name != storage_name:
+                other_storages[s.name] = f"Move cards to: {s.name}"
+
+        with ui.dialog() as d, ui.card().classes('w-96'):
+            ui.label(f'Delete "{storage_name}"?').classes('text-h6 text-red-400')
+            ui.label('Choose what to do with cards currently assigned to this storage:').classes('text-sm text-gray-300')
+            remap_select = ui.select(other_storages, value=None, label='Assigned Cards').classes('w-full')
+
+            async def confirm_delete():
+                remap_to = remap_select.value
+                ok = storage_service.delete_storage(col, storage_name, remap_to=remap_to)
+                if ok:
+                    await self.save_immediately()
+                    d.close()
+                    ui.notify(f'Deleted storage "{storage_name}"', type='positive')
+                    await self.back_to_gallery()
+                    await self.load_data()
+                else:
+                    ui.notify('Failed to delete storage.', type='negative')
+
+            with ui.row().classes('w-full justify-end gap-2 mt-4'):
+                ui.button('Cancel', on_click=d.close).props('flat')
+                ui.button('Delete', on_click=confirm_delete).props('color=negative')
+        d.open()
+
+    def open_position_dialog(self, row: StorageRow):
+        """Allows assigning or changing a card entry's binder slot or box divider."""
+        col = self.state['current_collection']
+        storage = self.state['current_storage']
+        if not col or not storage or not self.state['in_storage_only']:
+            return
+
+        layout_type = storage.get('layout_type') or 'none'
+        current_pos = row.storage_position or ''
+
+        with ui.dialog() as d, ui.card().classes('w-96'):
+            ui.label(f"Position: {row.api_card.name}").classes('text-h6 truncate')
+            ui.label(f"{row.set_code} · {row.rarity} (Qty: {row.quantity})").classes('text-xs text-gray-400')
+
+            page_inp = None
+            slot_inp = None
+            div_sel = None
+            free_inp = None
+
+            if layout_type == 'binder':
+                parsed = parse_binder_position(current_pos)
+                max_pages = storage.get('pages') or 20
+                max_slots = (storage.get('rows') or 3) * (storage.get('cols') or 3)
+                with ui.row().classes('w-full gap-2'):
+                    page_inp = ui.number('Page', value=parsed[0] if parsed else self.state['binder_page'], min=1, max=max_pages, step=1).classes('flex-1')
+                    slot_inp = ui.number('Slot', value=parsed[1] if parsed else 1, min=1, max=max_slots, step=1).classes('flex-1')
+            elif layout_type == 'box':
+                dividers = storage.get('dividers') or []
+                opts = {'': 'None (Unassigned)'}
+                for div in dividers:
+                    opts[f"Div: {div}"] = div
+                cur_val = current_pos if current_pos in opts else (f"Div: {current_pos}" if f"Div: {current_pos}" in opts else '')
+                div_sel = ui.select(opts, value=cur_val, label='Box Divider').classes('w-full')
+            else:
+                free_inp = ui.input('Position / Slot / Divider', value=current_pos, placeholder='e.g. P3-S5 or Div: Handtraps').classes('w-full')
+
+            async def apply_pos(clear_pos: bool = False):
+                if clear_pos:
+                    new_pos = None
+                elif layout_type == 'binder' and page_inp and slot_inp:
+                    new_pos = format_binder_position(int(page_inp.value or 1), int(slot_inp.value or 1))
+                elif layout_type == 'box' and div_sel:
+                    new_pos = div_sel.value or None
+                else:
+                    new_pos = (free_inp.value or '').strip() or None
+
+                if new_pos == row.storage_position:
+                    d.close()
+                    return
+
+                ok = CollectionEditor.move_card(
+                    col,
+                    row.api_card,
+                    row.set_code,
+                    row.rarity,
+                    row.language,
+                    row.condition,
+                    row.first_edition,
+                    from_storage=row.storage_location,
+                    to_storage=row.storage_location,
+                    quantity=row.quantity,
+                    image_id=row.image_id,
+                    variant_id=row.variant_id,
+                    from_position=row.storage_position,
+                    to_position=new_pos,
+                )
+                if ok:
+                    d.close()
+                    self.schedule_save()
+                    await self.load_detail_rows(reset_page=False)
+                    self.render_content.refresh()
+                    ui.notify(f"Updated position to {new_pos or 'Unassigned'}", type='positive')
+                else:
+                    ui.notify('Could not update position.', type='warning')
+
+            with ui.row().classes('w-full justify-between mt-4'):
+                ui.button('Clear', on_click=lambda: apply_pos(clear_pos=True)).props('flat color=warning')
+                with ui.row().classes('gap-2'):
+                    ui.button('Cancel', on_click=d.close).props('flat')
+                    ui.button('Save', on_click=lambda: apply_pos(False)).props('color=secondary')
+        d.open()
 
     # --- Renderers ---
 
@@ -756,14 +1053,62 @@ class StoragePage:
                 ui.label(s.get('description', '')).classes('oy-sub')
 
             with ui.column().classes('items-end gap-2'):
-                ui.button('Back', icon='arrow_back', on_click=self.back_to_gallery).props('flat color=white')
-                ui.button('Edit Storage', icon='edit', on_click=lambda: self.open_edit_storage_dialog(s)).props('outline color=white')
+                with ui.row().classes('gap-2'):
+                    ui.button('Back', icon='arrow_back', on_click=self.back_to_gallery).props('flat color=white')
+                    ui.button('Edit Storage', icon='edit', on_click=lambda: self.open_edit_storage_dialog(s)).props('outline color=white')
+                    ui.button('Delete', icon='delete', on_click=lambda: self.open_delete_storage_dialog(s)).props('outline color=negative')
+
+        layout_type = s.get('layout_type') or 'none'
+
+        # Optional Box Divider strip
+        if layout_type == 'box' and self.state['in_storage_only']:
+            dividers = s.get('dividers') or []
+            div_counts: Dict[str, int] = {}
+            unassigned_count = 0
+            for r in self.state['rows']:
+                if not r.storage_position:
+                    unassigned_count += r.quantity
+                else:
+                    raw = r.storage_position.strip()
+                    key_name = raw[4:].strip() if raw.lower().startswith('div:') else raw
+                    div_counts[key_name] = div_counts.get(key_name, 0) + r.quantity
+            all_div_names = list(dividers)
+            for k in sorted(div_counts.keys()):
+                if k not in all_div_names:
+                    all_div_names.append(k)
+
+            async def select_divider(div_val):
+                self.state['selected_divider'] = div_val
+                await self.apply_filters(reset_page=True)
+                self.render_content.refresh()
+
+            with ui.row().classes('w-full flex-wrap items-center gap-2 mb-3'):
+                ui.label('Dividers:').classes('text-xs text-gray-400 font-semibold')
+                all_active = self.state.get('selected_divider') is None
+                ui.button(
+                    f"All ({sum(r.quantity for r in self.state['rows'])})",
+                    on_click=lambda: select_divider(None),
+                ).props('dense unelevated color=secondary' if all_active else 'dense outline color=grey-5')
+                for div_name in all_div_names:
+                    is_active = self.state.get('selected_divider') == div_name
+                    cnt = div_counts.get(div_name, 0)
+                    ui.button(
+                        f"{div_name} ({cnt})",
+                        on_click=lambda d=div_name: select_divider(d),
+                    ).props('dense unelevated color=secondary' if is_active else 'dense outline color=grey-5')
+                if unassigned_count > 0:
+                    un_active = self.state.get('selected_divider') == '__UNASSIGNED__'
+                    ui.button(
+                        f"No Divider ({unassigned_count})",
+                        on_click=lambda: select_divider('__UNASSIGNED__'),
+                    ).props('dense unelevated color=secondary' if un_active else 'dense outline color=grey-5')
 
         with ui.row().classes('w-full items-center gap-4 bg-gray-800 p-2 rounded mb-4'):
             async def on_search(e):
                 self.state['search_text'] = e.value
                 await self.apply_filters()
-            ui.input(placeholder='Search cards...', on_change=on_search).props('dark icon=search debounce=300').classes('w-64')
+            ui.input(placeholder='Search name, set, passcode, slot...', value=self.state['search_text'], on_change=on_search) \
+                .props('dark icon=search debounce=250 clearable').classes('w-64')
 
             async def on_sort_change(e):
                 self.state['storage_detail_sort_by'] = e.value
@@ -772,7 +1117,7 @@ class StoragePage:
                 await self.apply_filters()
 
             with ui.row().classes('items-center gap-1'):
-                with ui.select(['Name', 'ATK', 'DEF', 'Level', 'Newest', 'Price', 'Quantity', 'Set Code'], value=self.state['storage_detail_sort_by'], label='Sort',
+                with ui.select(['Name', 'Position', 'ATK', 'DEF', 'Level', 'Newest', 'Price', 'Quantity', 'Set Code'], value=self.state['storage_detail_sort_by'], label='Sort',
                         on_change=on_sort_change).classes('w-32'):
                     ui.tooltip('Choose how to sort the displayed cards')
 
@@ -785,6 +1130,18 @@ class StoragePage:
                 icon = 'arrow_downward' if self.state.get('storage_detail_sort_desc') else 'arrow_upward'
                 with ui.button(icon=icon, on_click=toggle_sort_dir).props('flat round dense color=white'):
                     ui.tooltip('Toggle sort direction')
+
+            if layout_type == 'binder' and self.state['in_storage_only']:
+                async def set_view_mode(mode):
+                    self.state['detail_view_mode'] = mode
+                    self.render_content.refresh()
+
+                with ui.button_group():
+                    is_binder = self.state.get('detail_view_mode') == 'binder'
+                    ui.button('Binder Grid', on_click=lambda: set_view_mode('binder')) \
+                        .props('dense unelevated color=secondary' if is_binder else 'dense outline color=grey-5')
+                    ui.button('List Grid', on_click=lambda: set_view_mode('grid')) \
+                        .props('dense outline color=grey-5' if is_binder else 'dense unelevated color=secondary')
 
             ui.separator().props('vertical')
 
@@ -826,6 +1183,15 @@ class StoragePage:
 
     @ui.refreshable
     def render_detail_grid(self):
+        storage = self.state.get('current_storage') or {}
+        if (
+            self.state.get('in_storage_only')
+            and storage.get('layout_type') == 'binder'
+            and self.state.get('detail_view_mode') == 'binder'
+        ):
+            self._render_binder_page_grid(storage)
+            return
+
         rows = self.state['filtered_rows']
         start = (self.state['page'] - 1) * self.state['page_size']
         end = min(start + self.state['page_size'], len(rows))
@@ -834,6 +1200,62 @@ class StoragePage:
         with ui.element('div').classes(f'grid {CARD_GRID_COLUMNS} gap-4 w-full'):
             for row in visible_rows:
                 self.render_card(row)
+
+    def _render_binder_page_grid(self, storage: Dict):
+        pages = int(storage.get('pages') or 20)
+        rows_count = int(storage.get('rows') or 3)
+        cols_count = int(storage.get('cols') or 3)
+        slots_per_page = rows_count * cols_count
+        current_page = max(1, min(pages, int(self.state.get('binder_page') or 1)))
+        self.state['binder_page'] = current_page
+        highlighted = (self.state.get('highlighted_position') or '').strip().upper()
+
+        # Index filtered rows on this binder page by slot number
+        slot_map: Dict[int, List[StorageRow]] = {}
+        unslotted: List[StorageRow] = []
+        for r in self.state['filtered_rows']:
+            parsed = parse_binder_position(r.storage_position)
+            if parsed and parsed[0] == current_page and 1 <= parsed[1] <= slots_per_page:
+                slot_map.setdefault(parsed[1], []).append(r)
+            elif not parsed:
+                unslotted.append(r)
+
+        async def change_binder_page(delta: int):
+            self.state['binder_page'] = max(1, min(pages, current_page + delta))
+            self.render_detail_grid.refresh()
+
+        with ui.column().classes('w-full gap-4'):
+            with ui.row().classes('w-full items-center justify-between bg-gray-800/80 px-4 py-2 rounded'):
+                ui.label(f"Binder Page {current_page} of {pages} ({rows_count}×{cols_count})").classes('text-sm font-semibold text-white')
+                with ui.row().classes('items-center gap-2'):
+                    ui.button(icon='chevron_left', on_click=lambda: change_binder_page(-1)).props('flat dense color=white').set_enabled(current_page > 1)
+                    ui.label(f"P{current_page}").classes('text-sm font-mono font-bold text-amber-400')
+                    ui.button(icon='chevron_right', on_click=lambda: change_binder_page(1)).props('flat dense color=white').set_enabled(current_page < pages)
+
+            with ui.element('div').classes('grid gap-4 w-full max-w-4xl mx-auto').style(f'grid-template-columns: repeat({cols_count}, minmax(0, 1fr));'):
+                for slot_idx in range(1, slots_per_page + 1):
+                    coord = format_binder_position(current_page, slot_idx)
+                    is_target = highlighted == coord.upper()
+                    slot_rows = slot_map.get(slot_idx, [])
+                    ring_cls = 'border-2 border-amber-400 ring-2 ring-amber-400/50 bg-amber-950/20' if is_target else 'border border-gray-700 bg-gray-900/60'
+
+                    with ui.column().classes(f'p-2 rounded-lg min-h-[200px] gap-1 {ring_cls}'):
+                        with ui.row().classes('w-full justify-between items-center'):
+                            ui.label(coord).classes('text-xs font-mono font-bold ' + ('text-amber-300' if is_target else 'text-gray-400'))
+                            if is_target:
+                                ui.label('TARGET').classes('text-[10px] font-bold px-1 rounded bg-amber-500 text-black')
+                        if slot_rows:
+                            for r in slot_rows:
+                                self.render_card(r)
+                        else:
+                            with ui.column().classes('w-full flex-grow items-center justify-center border border-dashed border-gray-700 rounded p-4'):
+                                ui.label('Empty Slot').classes('text-xs text-gray-500')
+
+            if unslotted:
+                ui.label(f"Unslotted cards in this binder ({len(unslotted)}) — click a card to assign a slot:").classes('text-xs text-gray-400 mt-2')
+                with ui.element('div').classes(f'grid {CARD_GRID_COLUMNS} gap-4 w-full'):
+                    for r in unslotted[:24]:
+                        self.render_card(r)
 
     def _setup_card_tooltip(self, card: ApiCard, specific_image_id: int = None):
         if not card: return
@@ -900,12 +1322,16 @@ class StoragePage:
 
     def render_card(self, row: StorageRow):
         opacity = "opacity-100"
-        border_color = "border-gray-700"
-        if self.state['in_storage_only']:
-            border_color = "border-accent"
+        highlighted = (self.state.get('highlighted_position') or '').strip().lower()
+        is_highlighted = bool(highlighted and row.storage_position and row.storage_position.strip().lower() == highlighted)
+        border_color = "border-amber-400 ring-2 ring-amber-400/50" if is_highlighted else ("border-accent" if self.state['in_storage_only'] else "border-gray-700")
 
-        with ui.card().classes(f'collection-card w-full p-0 cursor-pointer {opacity} border {border_color} hover:scale-105 transition-transform') \
-                .on('contextmenu.prevent', lambda e, r=row: self.handle_right_click(e, r)):
+        card_el = ui.card().classes(f'collection-card w-full p-0 cursor-pointer {opacity} border {border_color} hover:scale-105 transition-transform') \
+            .on('contextmenu.prevent', lambda e, r=row: self.handle_right_click(e, r))
+        if self.state['in_storage_only']:
+            card_el.on('click', lambda _e, r=row: self.open_position_dialog(r))
+
+        with card_el:
 
             with ui.element('div').classes('relative w-full aspect-[2/3] bg-black'):
                 if row.image_url:
@@ -934,8 +1360,23 @@ class StoragePage:
             with ui.column().classes('p-2 gap-0 w-full'):
                 ui.label(row.api_card.name).classes('text-xs font-bold truncate w-full')
                 ui.label(row.rarity).classes('text-[10px] text-gray-400')
+                if row.storage_position:
+                    ui.label(row.storage_position).classes('text-[10px] font-mono text-amber-300 truncate w-full')
 
-    async def _update_view_model(self, card_id, variant_id, set_code, rarity, language, condition, first_edition, image_id, quantity_change, storage_location=None):
+    async def _update_view_model(
+        self,
+        card_id,
+        variant_id,
+        set_code,
+        rarity,
+        language,
+        condition,
+        first_edition,
+        image_id,
+        quantity_change,
+        storage_location=None,
+        storage_position=None,
+    ):
         """Updates the in-memory rows and refreshes the grid without full reload."""
         rows = self.state['rows']
 
@@ -948,16 +1389,19 @@ class StoragePage:
             # This update is for a storage location not currently being viewed.
             return
 
+        norm_pos = (storage_position.strip() or None) if isinstance(storage_position, str) else None
         target_row = None
         target_index = -1
 
-        # Find existing row
+        # Find existing row matching exact storage_position as well
         for i, row in enumerate(rows):
+            row_pos = (row.storage_position.strip() or None) if isinstance(row.storage_position, str) else None
             if (row.variant_id == variant_id and
                 row.language == language and
                 row.condition == condition and
                 row.first_edition == first_edition and
-                row.storage_location == storage_location):
+                row.storage_location == storage_location and
+                row_pos == norm_pos):
                 target_row = row
                 target_index = i
                 break
@@ -1001,7 +1445,8 @@ class StoragePage:
                     first_edition=first_edition,
                     image_id=image_id,
                     variant_id=variant_id,
-                    storage_location=storage_location
+                    storage_location=storage_location,
+                    storage_position=norm_pos,
                 )
                 rows.append(new_row)
 
@@ -1009,81 +1454,99 @@ class StoragePage:
         self.render_detail_grid.refresh()
         if hasattr(self, 'render_undo_button'): self.render_undo_button.refresh()
 
+    @audited("Undo last change")
     async def undo_last_action(self):
         col_name = self.state['selected_collection_file']
         if not col_name: return
+        if self.pending_log.has_pending(col_name) or self.save_task:
+            try:
+                await self.save_immediately()  # the scheduled change first, so it can be undone
+            except Exception as e:
+                logger.error(f"Save before undo failed: {e}")
+                ui.notify('Resolve the unsaved change first; nothing was undone.', type='warning')
+                return
 
-        last_change = changelog_manager.undo_last_change(col_name)
-        if last_change:
-            col = self.state['current_collection']
-            if not col: return
+        col = self.state['current_collection']
+        if not col: return
 
-            async def get_api_card(card_id):
-                lang = config_manager.get_language()
-                if not ygo_service._cards_cache.get(lang):
-                     await ygo_service.load_card_database(lang)
-                cards = ygo_service._cards_cache.get(lang, [])
-                for c in cards:
-                    if c.id == card_id:
-                        return c
-                return None
+        async def get_api_card(card_id):
+            lang = config_manager.get_language()
+            if not ygo_service._cards_cache.get(lang):
+                 await ygo_service.load_card_database(lang)
+            cards = ygo_service._cards_cache.get(lang, [])
+            for c in cards:
+                if c.id == card_id:
+                    return c
+            return None
 
-            async def apply_revert(change):
-                action = change['action']
-                qty = change['quantity']
+        def entries_of(change):
+            return change.get('changes', []) if change.get('type') == 'batch' else [change]
+
+        def revert_qty_of(change):
+            return revert_quantity(change)  # refuses legacy SET entries
+
+        async def revert(work, last):
+            for change in entries_of(last):
                 data = change['card_data']
-                revert_qty = -qty if action == 'ADD' else qty
-
-                # 1. Update Backend Collection
                 api_card = await get_api_card(data['card_id'])
                 if api_card:
                     CollectionEditor.apply_change(
-                        collection=col,
+                        collection=work,
                         api_card=api_card,
                         set_code=data.get('set_code', ''),
                         rarity=data.get('rarity', ''),
                         language=data['language'],
-                        quantity=revert_qty,
+                        quantity=revert_qty_of(change),
                         condition=data['condition'],
                         first_edition=data['first_edition'],
                         image_id=data.get('image_id'),
                         variant_id=data.get('variant_id'),
                         mode='ADD',
-                        storage_location=data.get('storage_location')
+                        storage_location=data.get('storage_location'),
+                        storage_position=data.get('storage_position'),
                     )
 
-                # 2. Update Frontend View Model
-                # Check if this change entry corresponds to the current view
-                view_loc = self.state['current_storage']['name'] if self.state['in_storage_only'] else None
-                change_loc = data.get('storage_location')
-
-                if change_loc == view_loc:
-                    await self._update_view_model(
-                        card_id=data['card_id'],
-                        variant_id=data.get('variant_id'),
-                        set_code=data.get('set_code', ''),
-                        rarity=data.get('rarity', ''),
-                        language=data['language'],
-                        condition=data['condition'],
-                        first_edition=data['first_edition'],
-                        image_id=data.get('image_id'),
-                        quantity_change=revert_qty,
-                        storage_location=change_loc
-                    )
-
-            if last_change.get('type') == 'batch':
-                changes = last_change.get('changes', [])
-                for c in changes:
-                    await apply_revert(c)
-                ui.notify(f"Undid: {last_change.get('description')}", type='positive')
-            else:
-                await apply_revert(last_change)
-                ui.notify(f"Undid: {last_change.get('action')}", type='positive')
-
-            # Schedule save instead of immediate blocking
-            self.schedule_save()
-        else:
+        # Revert on a copy, save it, and only then mark the change undone (#600):
+        # a refused save leaves the page and the changelog as they were.
+        try:
+            async with self.save_lock:
+                undone = await undo_collection_from_ui(col, col_name, changelog_manager, revert)
+        except SaveConflictError:
+            return  # the dialog explains it; Undo can be retried
+        except Exception as e:
+            logger.error(f"Undo failed: {e}")
+            ui.notify(f"Undo failed: {error_text(e)}", type='negative')
+            return
+        if not undone:
             ui.notify("Nothing to undo.", type='warning')
+            return
+        last_change, saved = undone
+        self.state['current_collection'] = saved
+
+        # Update the view model of the storage shown
+        view_loc = None
+        if self.state.get('current_storage') and self.state['in_storage_only']:
+            view_loc = self.state['current_storage']['name']
+        for change in entries_of(last_change):
+            data = change['card_data']
+            change_loc = data.get('storage_location')
+            if change_loc == view_loc:
+                await self._update_view_model(
+                    card_id=data['card_id'],
+                    variant_id=data.get('variant_id'),
+                    set_code=data.get('set_code', ''),
+                    rarity=data.get('rarity', ''),
+                    language=data['language'],
+                    condition=data['condition'],
+                    first_edition=data['first_edition'],
+                    image_id=data.get('image_id'),
+                    quantity_change=revert_qty_of(change),
+                    storage_location=change_loc,
+                    storage_position=data.get('storage_position'),
+                )
+        label = last_change.get('description') if last_change.get('type') == 'batch' else last_change.get('action')
+        ui.notify(f"Undid: {label}", type='positive')
+        if hasattr(self, 'render_undo_button'): self.render_undo_button.refresh()
 
     async def handle_right_click(self, e, row: StorageRow):
         col = self.state['current_collection']
@@ -1108,14 +1571,16 @@ class StoragePage:
 
         avail = CollectionEditor.get_quantity(
             col, row.api_card.id, row.variant_id, row.set_code, row.rarity, row.image_id,
-            row.language, row.condition, row.first_edition, storage_location=from_loc
+            row.language, row.condition, row.first_edition, storage_location=from_loc,
+            storage_position=row.storage_position
         )
 
         if avail >= qty:
             CollectionEditor.move_card(
                 col, row.api_card, row.set_code, row.rarity, row.language,
                 row.condition, row.first_edition, from_storage=from_loc, to_storage=to_loc,
-                quantity=qty, image_id=row.image_id, variant_id=row.variant_id
+                quantity=qty, image_id=row.image_id, variant_id=row.variant_id,
+                from_position=row.storage_position, to_position=None
             )
             success = True
 
@@ -1128,7 +1593,8 @@ class StoragePage:
                     'set_code': row.set_code, 'rarity': row.rarity,
                     'language': row.language, 'condition': row.condition, 'first_edition': row.first_edition,
                     'image_id': row.image_id,
-                    'storage_location': from_loc
+                    'storage_location': from_loc,
+                    'storage_position': row.storage_position,
                 }},
                 {'action': 'ADD', 'quantity': qty, 'card_data': {
                     'card_id': row.api_card.id,
@@ -1136,10 +1602,11 @@ class StoragePage:
                     'set_code': row.set_code, 'rarity': row.rarity,
                     'language': row.language, 'condition': row.condition, 'first_edition': row.first_edition,
                     'image_id': row.image_id,
-                    'storage_location': to_loc
+                    'storage_location': to_loc,
+                    'storage_position': None,
                 }}
             ]
-            changelog_manager.log_batch_change(col_file, f"Moved {row.api_card.name}", changes)
+            self.pending_log.log_batch_change(col_file, f"Moved {row.api_card.name}", changes)
 
         else:
             msg = "Not enough copies available!" if not self.state['in_storage_only'] else "Not enough copies in storage!"
@@ -1161,7 +1628,8 @@ class StoragePage:
                 first_edition=row.first_edition,
                 image_id=row.image_id,
                 quantity_change=-qty,
-                storage_location=view_loc
+                storage_location=view_loc,
+                storage_position=row.storage_position,
             )
 
             self.schedule_save()
@@ -1217,6 +1685,14 @@ class StoragePage:
         if self.filter_pane: self.filter_pane.reset_ui_elements()
         await self.apply_filters()
 
-def storage_page():
-    page = StoragePage()
+def storage_page(
+    initial_location: Optional[str] = None,
+    initial_position: Optional[str] = None,
+    initial_collection: Optional[str] = None,
+):
+    page = StoragePage(
+        initial_location=initial_location,
+        initial_position=initial_position,
+        initial_collection=initial_collection,
+    )
     page.build_ui()

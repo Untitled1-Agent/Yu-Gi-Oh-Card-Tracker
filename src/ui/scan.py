@@ -1,5 +1,8 @@
 from nicegui import ui, app, run, events
+from src.core.audit import audit, audited
 import logging
+import sys
+from src.services.scanner.local_readers import vision, qwen
 import os
 import shutil
 import asyncio
@@ -17,13 +20,30 @@ import io
 # Import the module, not the instance, to avoid stale references on reload
 from src.services.scanner import manager as scanner_service
 from src.services.scanner import SCANNER_AVAILABLE
+from src.services.scanner.session_state import (
+    CardReplacementStateMachine,
+    FrameObservation,
+    ScanSessionState,
+    SessionSlotTracker,
+    SwapTrigger,
+    atomic_save_json,
+    parse_dhash_hex,
+)
 from src.core.persistence import persistence
+from src.ui.save_conflict import save_collection_from_ui
 from src.core.models import Collection, CollectionCard, CollectionVariant, CollectionEntry, ApiCard
 from src.services.collection_editor import CollectionEditor
 from src.services.undo_service import UndoService
 from src.services.ygo_api import ygo_service
 from src.services.image_manager import image_manager
-from src.ui.components.ambiguity_dialog import AmbiguityDialog
+from src.services.scanner.previews import CapturePreviews
+from src.services.scanner.models import require_individual_confirmation
+from src.services.review_queue import (
+    ReviewQueueService,
+    ReviewResolution,
+    should_route_to_review,
+)
+from src.ui.components.uncertainty_review import UncertaintyReviewPanel
 from src.ui.components.filter_pane import FilterPane
 from src.ui.components.single_card_view import SingleCardView
 from src.ui.theme import page_header
@@ -107,6 +127,105 @@ def _build_collection_entries(col: Collection, api_card_map: Dict[int, ApiCard])
     return entries
 
 JS_CAMERA_CODE = """
+<style>
+/* Hands-Free Scan HUD — WCAG 2.2 AA dark-surface tokens, :focus-visible & reduced motion */
+.scan-hud-top,
+.scan-hud-viewport {
+    background: #12101a;
+    color: #f5f2fb;
+}
+.scan-hud-btn:focus-visible,
+.scan-hud-top button:focus-visible,
+.scan-hud-top select:focus-visible {
+    outline: 2px solid #b491ff !important;
+    outline-offset: 2px !important;
+}
+.scan-state-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    color: #f5f2fb;
+    background: rgba(255, 255, 255, 0.12);
+}
+.scan-state-badge.state-waiting { background: rgba(137, 180, 250, 0.22); color: #dceaff; border-color: rgba(137, 180, 250, 0.5); }
+.scan-state-badge.state-settling { background: rgba(249, 226, 175, 0.22); color: #fff3d1; border-color: rgba(249, 226, 175, 0.55); }
+.scan-state-badge.state-captured { background: rgba(166, 227, 161, 0.24); color: #e2fbe0; border-color: rgba(166, 227, 161, 0.6); }
+.scan-state-badge.state-locked { background: rgba(203, 166, 247, 0.24); color: #f2e6ff; border-color: rgba(203, 166, 247, 0.6); }
+.scan-state-badge.state-paused { background: rgba(249, 226, 175, 0.18); color: #ffefc7; border-color: rgba(249, 226, 175, 0.45); }
+.scan-state-badge.state-error { background: rgba(243, 139, 168, 0.26); color: #ffe2ea; border-color: rgba(243, 139, 168, 0.65); }
+
+.scan-reticle {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    box-sizing: border-box;
+    transform: translate(-50%, -50%);
+    border: 2px dashed rgba(203, 166, 247, 0.72);
+    border-radius: 12px;
+    pointer-events: none;
+    transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+.scan-reticle.pulse {
+    border-style: solid;
+    border-color: #a6e3a1;
+    box-shadow: 0 0 0 4px rgba(166, 227, 161, 0.38), inset 0 0 24px rgba(166, 227, 161, 0.25);
+}
+.scan-reticle.locked {
+    border-style: solid;
+    border-color: #cba6f7;
+}
+.scan-reticle.error {
+    border-style: solid;
+    border-color: #f38ba8;
+}
+.scan-ack-toast {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 10px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: rgba(18, 16, 26, 0.9);
+    color: #f5f2fb;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    font-size: 12.5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.scan-ack-toast.err {
+    border-color: rgba(243, 139, 168, 0.75);
+    background: rgba(45, 16, 28, 0.94);
+    color: #ffe2ea;
+}
+.scan-hide-mobile { display: inline-flex; }
+.scan-show-mobile { display: none; }
+@media (max-width: 767px) {
+    .scan-hide-mobile { display: none !important; }
+    .scan-show-mobile { display: inline-flex !important; }
+    .scan-hud-btn,
+    .scan-hud-top button,
+    .scan-hud-top select {
+        min-height: 44px !important;
+        min-width: 44px !important;
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    .scan-reticle,
+    .scan-reticle.pulse,
+    #scan-overlay {
+        transition: none !important;
+        animation: none !important;
+    }
+}
+</style>
 <script>
 window.scannerVideo = null;
 window.debugVideo = null;
@@ -116,12 +235,605 @@ window.overlayCtx = null;
 window.scanOverlayTimer = null;
 window.scanner_js_loaded = true;
 
+// Hands-Free continuous scanning state
+window.handsFreeActive = false;
+window.handsFreeEnabled = true;
+window.handsFreePaused = false;
+window.handsFreeChimeEnabled = true;
+window.handsFreeTimer = null;
+window.handsFreeRotation = 0;
+window._hfCanvas = null;
+window._hfCtx = null;
+window._hfPrevGray = null;
+window._hfLocked = null;
+window._hfState = 'idle';
+window._hfSettleCount = 0;
+window._hfDisruptionCount = 0;
+window._hfSwapCandidateCount = 0;
+window._hfAudioCtx = null;
+
 function initScanner() {
+    setRotation(window.handsFreeRotation);
     window.scannerVideo = document.getElementById('scanner-video');
     window.overlayCanvas = document.getElementById('overlay-canvas');
     if (window.overlayCanvas) {
         window.overlayCtx = window.overlayCanvas.getContext('2d');
     }
+}
+
+function playScanChime(kind) {
+    if (!window.handsFreeChimeEnabled) return;
+    try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!window._hfAudioCtx) window._hfAudioCtx = new AudioCtx();
+        const ctx = window._hfAudioCtx;
+        if (ctx.state === 'suspended') ctx.resume();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = kind === 'error' ? 330 : 880;
+        gain.gain.setValueAtTime(0.08, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.09);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.095);
+    } catch (e) {
+        // Ignore audio autoplay restrictions
+    }
+}
+
+function triggerCapturePulse() {
+    const reticle = document.getElementById('scan-reticle');
+    if (!reticle) return;
+    reticle.classList.add('pulse');
+    setTimeout(() => {
+        reticle.classList.remove('pulse');
+    }, 140);
+}
+
+function updateHudDom(badgeText, badgeClass, toastText, isError) {
+    const badge = document.getElementById('hud-state-badge');
+    if (badge) {
+        badge.textContent = badgeText;
+        badge.className = 'scan-state-badge ' + badgeClass;
+    }
+    const toast = document.getElementById('hud-ack-toast');
+    if (toast && toastText) {
+        toast.textContent = toastText;
+        toast.className = 'scan-ack-toast' + (isError ? ' err' : '');
+        toast.setAttribute('role', isError ? 'alert' : 'status');
+        toast.setAttribute('aria-live', isError ? 'assertive' : 'polite');
+    }
+    const reticle = document.getElementById('scan-reticle');
+    if (reticle) {
+        reticle.classList.toggle('locked', badgeClass === 'state-locked');
+        reticle.classList.toggle('error', !!isError);
+    }
+}
+
+function _computeFrameMetrics(video) {
+    const W = 96, H = 64;
+    if (!window._hfCanvas) {
+        window._hfCanvas = document.createElement('canvas');
+        window._hfCanvas.width = W;
+        window._hfCanvas.height = H;
+        window._hfCtx = window._hfCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    const ctx = window._hfCtx;
+    ctx.drawImage(video, 0, 0, W, H);
+    const imgData = ctx.getImageData(0, 0, W, H).data;
+    const gray = new Uint8Array(W * H);
+    for (let i = 0, j = 0; i < imgData.length; i += 4, j++) {
+        gray[j] = (imgData[i] * 77 + imgData[i + 1] * 150 + imgData[i + 2] * 29) >> 8;
+    }
+
+    // Fit a bounded global gain and offset before measuring motion.
+    // Auto-exposure and LED flicker change all pixels together, while a
+    // moving hand or replacement changes the spatial pattern.
+    let motionMad = 0, rawMotionMad = 0;
+    const prev = window._hfPrevGray;
+    if (prev && prev.length === gray.length) {
+        let sx = 0, sy = 0, xx = 0, xy = 0;
+        for (let i = 0; i < gray.length; i++) {
+            const x = prev[i], y = gray[i];
+            sx += x; sy += y; xx += x*x; xy += x*y;
+            rawMotionMad += Math.abs(y - x);
+        }
+        const n = gray.length;
+        const variance = xx - sx*sx/n;
+        const slope = variance > n*25 ? (xy - sx*sy/n)/variance : 1;
+        const gain = Math.min(1.25, Math.max(.8, slope));
+        const offset = Math.min(32, Math.max(-32, (sy - gain*sx)/n));
+        for (let i = 0; i < n; i++) motionMad += Math.abs(gray[i] - gain*prev[i] - offset);
+        rawMotionMad /= n;
+        motionMad = Math.min(rawMotionMad, motionMad/n);
+    }
+    window._hfPrevGray = gray;
+
+    // Reticle ROI (center 56% x 84%)
+    const rx0 = Math.floor(W * 0.22), rx1 = Math.floor(W * 0.78);
+    const ry0 = Math.floor(H * 0.08), ry1 = Math.floor(H * 0.92);
+    let edgeSum = 0, edgeCount = 0, fineSum = 0;
+    let cxSum = 0, cySum = 0, wSum = 0;
+    let minX = rx1, maxX = rx0, minY = ry1, maxY = ry0;
+    const hist = new Float32Array(16);
+    let roiPixels = 0, graySum = 0, graySquares = 0;
+    // Keep signed local edges in memory only. A fixed glare stripe can
+    // dominate the sparse horizontal hash even after a complete swap.
+    const texture = new Int8Array((rx1 - rx0 - 2) * (ry1 - ry0 - 2));
+
+    for (let y = ry0 + 1; y < ry1 - 1; y++) {
+        for (let x = rx0 + 1; x < rx1 - 1; x++) {
+            const idx = y * W + x;
+            const g = gray[idx];
+            hist[g >> 4] += 1;
+            const edge = gray[idx + W] - gray[idx - W];
+            texture[roiPixels] = edge > 10 ? 1 : edge < -10 ? -1 : 0;
+            roiPixels += 1;
+            graySum += g;
+            graySquares += g * g;
+            const gx = Math.abs(gray[idx + 1] - gray[idx - 1]);
+            const gy = Math.abs(gray[idx + W] - gray[idx - W]);
+            const grad = gx + gy;
+            // A broad shadow or a hand can have strong edges but little fine texture.
+            fineSum += Math.abs(4 * g - gray[idx - 1] - gray[idx + 1] - gray[idx - W] - gray[idx + W]);
+            edgeSum += grad;
+            edgeCount += 1;
+            if (grad > 28) {
+                cxSum += x * grad;
+                cySum += y * grad;
+                wSum += grad;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+        }
+    }
+    const meanEdge = edgeCount > 0 ? (edgeSum / edgeCount) : 0;
+    const fineDetail = fineSum / roiPixels;
+    const luminance = graySum / roiPixels;
+    const contrast = Math.sqrt(Math.max(0, graySquares / roiPixels - luminance ** 2));
+    // Bounded gain on the edge measurement only. Retain the original
+    // image, motion, hash and exposure floor for de-duplication.
+    const focusEdge = meanEdge * Math.max(1, Math.min(3, 110 / Math.max(1, luminance)));
+    const boosted = meanEdge < 14 || !wSum;
+    const cardPresent = !boosted ||
+        (focusEdge >= 14 && contrast >= 7 && luminance >= 12);
+    const cx = wSum > 0 ? (cxSum / wSum) / W : 0.5;
+    const cy = wSum > 0 ? (cySum / wSum) / H : 0.5;
+    const bbox = cardPresent
+        ? [minX / W, minY / H, Math.max(1, maxX - minX) / W, Math.max(1, maxY - minY) / H]
+        : null;
+
+    if (roiPixels > 0) {
+        for (let b = 0; b < 16; b++) hist[b] /= roiPixels;
+    }
+
+    // 64-bit dHash (9x8 grid over reticle)
+    let hashHi = 0, hashLo = 0;
+    const stepX = (rx1 - rx0) / 9;
+    const stepY = (ry1 - ry0) / 8;
+    let bitIdx = 0;
+    for (let row = 0; row < 8; row++) {
+        const py = Math.min(H - 1, Math.floor(ry0 + (row + 0.5) * stepY));
+        for (let col = 0; col < 8; col++) {
+            const px1 = Math.min(W - 1, Math.floor(rx0 + (col + 0.5) * stepX));
+            const px2 = Math.min(W - 1, Math.floor(rx0 + (col + 1.5) * stepX));
+            const bit = gray[py * W + px1] > gray[py * W + px2] ? 1 : 0;
+            if (bitIdx < 32) {
+                hashHi = (hashHi * 2) + bit;
+            } else {
+                hashLo = (hashLo * 2) + bit;
+            }
+            bitIdx++;
+        }
+    }
+    const dhashHex = (hashHi >>> 0).toString(16).padStart(8, '0') + (hashLo >>> 0).toString(16).padStart(8, '0');
+
+    // Border/edge ring sample for subtle drop-on-top detection
+    const borderSample = new Uint8Array(64);
+    let bi = 0;
+    for (let k = 0; k < 16; k++) {
+        const tx = Math.floor(rx0 + ((rx1 - rx0) * k) / 16);
+        const ty = Math.floor(ry0 + ((ry1 - ry0) * k) / 16);
+        borderSample[bi++] = gray[ry0 * W + tx];
+        borderSample[bi++] = gray[(ry1 - 1) * W + tx];
+        borderSample[bi++] = gray[ty * W + rx0];
+        borderSample[bi++] = gray[ty * W + (rx1 - 1)];
+    }
+
+    return { cardPresent, motionMad, rawMotionMad, meanEdge, fineDetail, contrast, luminance, focusEdge, boosted, cx, cy, bbox, dhashHex, hist, borderSample, texture };
+}
+
+function _hammingHex64(a, b) {
+    if (!a || !b || a.length !== 16 || b.length !== 16) return 0;
+    const hi = (parseInt(a.slice(0, 8), 16) ^ parseInt(b.slice(0, 8), 16)) >>> 0;
+    const lo = (parseInt(a.slice(8, 16), 16) ^ parseInt(b.slice(8, 16), 16)) >>> 0;
+    const pop = (v) => {
+        v = v - ((v >>> 1) & 0x55555555);
+        v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
+        return (((v + (v >>> 4)) & 0x0F0F0F0F) * 0x01010101) >>> 24;
+    };
+    return pop(hi) + pop(lo);
+}
+
+function retryHandsFreeCapture(attempt, message) {
+    // Ignore a late response if the user moved on or stopped the camera.
+    if (window._hfState !== 'locked' || window._hfAttempt !== attempt ||
+        !window.handsFreeActive || !window.handsFreeEnabled || window.handsFreePaused) return;
+    if (window._hfRetries >= 3) {
+        window._hfRetryTrigger = null;
+        updateHudDom(message, 'state-locked', 'Move the card or try a manual capture', false);
+        return;
+    }
+    if (message === "Reading again") window._hfLastAbsentMs = 0;
+    window._hfRetries++;
+    window._hfRetryBase = window._hfLocked;
+    window._hfState = 'settling';
+    window._hfLocked = null;
+    window._hfPeakEdge = 0;
+    // Count matching observations during the server round trip, but
+    // always require a fresh frame after the rejection arrives.
+    window._hfSettleCount = message === 'Out of focus' ? window._hfLockedTicks : 0;
+    window._hfPreviousCapture = null;
+    // Retry soft focus promptly. Back off longer when the bounded queue fills.
+    window._hfRetryFocus = message === 'Out of focus';
+    const delays = message === 'Queue full' ? [750, 1500, 2500]
+        : [window._hfRetryFocus ? 225 : 300, 450, 700];
+    window._hfRetryDelay = message === "Reading again" ? 650 : delays[window._hfRetries - 1];
+    updateHudDom(message, 'state-settling', 'Hold steady · Retrying automatically', false);
+}
+
+function consumeManualPlacement() {
+    // A successful manual scan already consumed any preceding removal.
+    // Invalidate outstanding retry callbacks without unlocking a stationary card.
+    window._hfLastEmptyTick = null;
+    window._hfAbsentSince = null;
+    window._hfLastAbsentMs = 0;
+    window._hfAttempt = null;
+    window._hfRetryTrigger = null;
+    window._hfRetries = 0;
+    window._hfRetryBase = null;
+    window._hfAfterMotion = false;
+    window._hfStillSince = null;
+    window._hfLastMotion = null;
+    window._hfSawSweep = false;
+    window._hfEpoch = (window._hfEpoch || 0) + 1;
+    window._hfSettleCount = window._hfSwapCandidateCount = window._hfDisruptionCount = 0;
+    window._hfPeakEdge = 0;
+    window._hfPreviousCapture = null;
+}
+
+function resetHandsFreeState() {
+    consumeManualPlacement();
+    window._hfPeakEdge = 0;
+    window._hfState = 'idle';
+    window._hfLocked = null;
+    window._hfSettleCount = 0;
+    window._hfDisruptionCount = 0;
+    window._hfSwapCandidateCount = 0;
+    window._hfPrevGray = null;
+}
+
+function setHandsFreeConfig(enabled, paused, chimeEnabled, rotation) {
+    if (!enabled || paused || rotation !== window.handsFreeRotation) {
+        consumeManualPlacement();
+    }
+    window.handsFreeEnabled = !!enabled;
+    window.handsFreePaused = !!paused;
+    window.handsFreeChimeEnabled = !!chimeEnabled;
+    if (typeof rotation === 'number') window.handsFreeRotation = rotation;
+    if (window.handsFreePaused) {
+        updateHudDom('Paused', 'state-paused', 'Hands-free paused · Press Space to resume', false);
+    } else if (window.handsFreeActive && window.handsFreeEnabled) {
+        updateHudDom('Waiting', 'state-waiting', 'Ready for hands-free capture · Place card in reticle', false);
+    }
+}
+
+function startHandsFreeLoop() {
+    stopHandsFreeLoop();
+    window.handsFreeActive = true;
+    resetHandsFreeState();
+    const videoSource = window.scannerVideo;
+    const generation = window._hfGeneration;
+    const started = performance.now();
+    let lastTick = null, lastFrame = null, gapMax = 0;
+    const tick = async () => {
+        if (generation !== window._hfGeneration || !window.handsFreeActive || !window.handsFreeEnabled || window.handsFreePaused) return;
+        const video = window.scannerVideo;
+        const epoch = window._hfEpoch;
+        const now = performance.now();
+        const gap = now - (lastTick ?? started);
+        if (lastTick !== null && gap < 55) return;
+        const hidden = typeof document !== 'undefined' && document.hidden;
+        if (gap > 350) {
+            window._hfLockedTicks = 0;
+            // Widely spaced samples cannot establish a stable placement.
+            window._hfSettleCount = window._hfSwapCandidateCount = window._hfDisruptionCount = 0;
+            window._hfPreviousCapture = null;
+            window._hfLastEmptyTick = null;
+            window._hfPeakEdge = 0;
+            window._hfWarningUntil = now + 5000;
+        }
+        if (typeof document !== 'undefined') {
+            const warning = document.getElementById?.('hf-timing-warning');
+            if (warning) warning.textContent = hidden || now < window._hfWarningUntil
+                ? 'Camera sampling slowed. Keep this tab visible and check for missed cards.' : '';
+        }
+        if (!video || video.readyState < 2 || video.paused || video.ended) return;
+        const serial = video.getVideoPlaybackQuality?.().totalVideoFrames || video.currentTime;
+        if (serial != null && serial === lastFrame) return;
+        lastFrame = serial;
+        lastTick = now;
+        gapMax = Math.max(gap, gapMax);
+        const m = _computeFrameMetrics(video);
+        let shouldCapture = false;
+        let trigger = 'none';
+        let borderMad = 0;
+        let histDelta = 0;
+
+        // Low edge energy alone can be autofocus or a dim card. Count only
+        // consecutive observations of a still, nearly uniform empty reticle.
+        const empty = !m.cardPresent && m.meanEdge < 8 && m.contrast < 20 &&
+            (m.luminance ?? 255) >= 40 && m.motionMad <= 4;
+        const focusEdge = m.focusEdge ?? m.meanEdge;
+        // A genuine replacement during a retry gets the normal cadence.
+        // Never carry absence credit or stack intent to the next picture.
+        if (window._hfRetries && window._hfRetryBase && m.cardPresent && m.motionMad <= 5 &&
+                _hammingHex64(m.dhashHex, window._hfRetryBase.dhashHex) >= 16) {
+            consumeManualPlacement();
+            window._hfPeakEdge = 0;
+            window._hfSettleCount = 0;
+        }
+        if (empty) {
+            if (window._hfAbsentSince === null || window._hfLastEmptyTick === null || now - window._hfLastEmptyTick > 250) {
+                window._hfAbsentSince = now;
+            }
+            window._hfLastEmptyTick = now;
+            if (now - window._hfAbsentSince >= 800) {
+                window._hfLastAbsentMs = now - window._hfAbsentSince;
+                window._hfState = 'idle';
+                window._hfLocked = null;
+                window._hfRetries = 0;
+                window._hfRetryBase = null;
+            }
+        } else {
+            window._hfLastEmptyTick = null;
+            window._hfAbsentSince = null;
+        }
+        const delay = window._hfRetryBase ? window._hfRetryDelay : 650;
+        const attemptGap = now - (window._hfLastCaptureAt ?? -Infinity);
+        // Let a dim, low-detail transition clear before locking this placement.
+        // Sharp, well-exposed replacements keep the three-observation fast path.
+        if (gap > 350) {
+            window._hfLastMotion = null;
+            window._hfSawSweep = false;
+        }
+        if (m.motionMad > 5) {
+            window._hfSawSweep = window._hfLastMotion !== null && now - window._hfLastMotion <= 300;
+            window._hfLastMotion = now;
+        }
+        if (gap > 350 || !m.cardPresent || m.motionMad > 5) window._hfStillSince = null;
+        else if (window._hfStillSince === null) window._hfStillSince = now;
+        const stillMs = now - (window._hfStillSince ?? now);
+        const weak = m.luminance < 30 || (m.luminance < 40 && m.fineDetail < 22);
+        // After a visible sweep, three normal timer intervals suffice. At
+        // startup or after a single jump, allow a longer pause for the hand
+        // to clear. Strong fine detail immediately restores normal cadence.
+        const settleMs = weak ? (window._hfSawSweep ? 225 : 500) : 0;
+        const cooled = attemptGap >= delay && stillMs >= settleMs;
+        if (window._hfState === 'idle' || window._hfState === 'settling') {
+            if (!m.cardPresent) {
+                window._hfRetryTrigger = null;
+                window._hfAfterMotion = false;
+                window._hfState = 'idle';
+                window._hfSettleCount = 0;
+                window._hfPeakEdge = 0;
+                const hint = m.luminance < 40 ? 'Very low light · Brighten the card or capture manually'
+                    : 'Place card inside reticle · Auto-capture ready';
+                updateHudDom('Waiting', 'state-waiting', hint, false);
+            } else {
+                window._hfState = 'settling';
+                // Decay the focus reference by 4% per tick. A single high-contrast
+                // hand or previous card must not block a steady placement forever.
+                // The server still checks absolute sharpness before accepting.
+                window._hfPeakEdge = Math.max((window._hfPeakEdge || 0) * 0.96, focusEdge);
+                if (m.motionMad <= 4 && window._hfSettleCount === 0) {
+                    // A bright hand over a dim card should cost at most one extra steady tick.
+                    window._hfPeakEdge = Math.min(window._hfPeakEdge, focusEdge * 1.12);
+                }
+                // Autofocus can raise pixel MAD just as the picture resolves.
+                // Keep settling credit only for a matching, increasingly detailed
+                // retry, never for a sweep or an unrelated replacement.
+                const retry = window._hfRetryBase;
+                const refocused = retry && window._hfRetryFocus && m.motionMad <= 8 && !weak &&
+                    m.fineDetail >= 1.2 * retry.fineDetail &&
+                    _hammingHex64(m.dhashHex, retry.dhashHex) <= 6;
+                // A resolving lens can briefly raise pixel differences on the
+                // third steady tick. Require both the preceding picture and
+                // rising fine detail before allowing this narrow exception.
+                const last = window._hfPreviousCapture;
+                const sharpening = !weak && window._hfSettleCount >= 2 && last?.image &&
+                    now - last.time <= 180 && m.motionMad <= 5 && m.fineDetail > last.detail &&
+                    _hammingHex64(m.dhashHex, last.hash) <= 6;
+                if ((m.motionMad <= 4.0 || refocused || sharpening) && focusEdge >= 0.9 * window._hfPeakEdge) {
+                    window._hfSettleCount++;
+                } else {
+                    window._hfSettleCount = 0;
+                }
+                updateHudDom('Settling', 'state-settling', 'Hold steady… capturing once settled', false);
+                // If focus is still climbing, leave one more sample for it
+                // to resolve. Bound this wait even when detail plateaus.
+                const improving = retry && window._hfRetryFocus && attemptGap < 350 &&
+                    m.fineDetail > 1.08 * retry.fineDetail && !refocused;
+                if (window._hfSettleCount >= 3 && !improving && (cooled || (refocused && attemptGap >= 180))) {
+                    shouldCapture = true;
+                    trigger = window._hfRetryTrigger || (window._hfAfterMotion ? 'settled_after_motion' : 'initial_present');
+                }
+            }
+        } else {
+            const matches = m.cardPresent && m.motionMad <= 4 && window._hfLocked &&
+                _hammingHex64(m.dhashHex, window._hfLocked.dhashHex) <= 6;
+            window._hfLockedTicks = matches ? Math.min(2, window._hfLockedTicks + 1) : 0;
+            // Keep the lock through focus and exposure dips. Motion can
+            // propose a different card, but cannot prove a removal.
+            const isMotionBurst = m.motionMad >= 14.0;
+            if (isMotionBurst) {
+                window._hfDisruptionCount++;
+                window._hfSwapCandidateCount = 0;
+                if (window._hfDisruptionCount >= 2) {
+                    window._hfRetryTrigger = null;
+                    window._hfLastAbsentMs = 0;
+                    window._hfAfterMotion = true;
+                    window._hfRetries = 0;
+                    window._hfState = 'settling';
+                    window._hfPeakEdge = 0;
+                    window._hfLocked = null;
+                    window._hfDisruptionCount = 0;
+                    window._hfSettleCount = 0;
+                    updateHudDom('Settling', 'state-settling', 'Motion detected · Settling next card…', false);
+                }
+            } else {
+                window._hfDisruptionCount = 0;
+                if (m.cardPresent && m.motionMad <= 5.0 && window._hfLocked) {
+                    const base = window._hfLocked;
+                    const disp = Math.hypot(m.cx - base.cx, m.cy - base.cy);
+                    const dhashDist = _hammingHex64(m.dhashHex, base.dhashHex);
+                    let bSum = 0;
+                    for (let i = 0; i < 64; i++) bSum += Math.abs(m.borderSample[i] - base.borderSample[i]);
+                    borderMad = bSum / 64.0;
+                    for (let i = 0; i < 16; i++) histDelta += Math.abs(m.hist[i] - base.hist[i]);
+
+                    // Only a clearly different picture counts as a new card. Pose, border and
+                    // histogram shifts also happen when the camera refocuses or re-exposes the
+                    // same card, which flooded the queue with duplicates (#626).
+                    // Opposing edge directions survive a change of exposure
+                    // or focus far less often than a genuine new picture.
+                    let opposite = 0;
+                    if (m.texture && base.texture) {
+                        for (let i = 0; i < m.texture.length; i++) {
+                            if (m.texture[i] * base.texture[i] < 0) opposite++;
+                        }
+                    }
+                    const swapped = dhashDist >= 16 ||
+                        (dhashDist >= 8 && opposite > .04 * (m.texture?.length ?? 0));
+                    if (swapped) {
+                        window._hfSwapCandidateCount++;
+                        if (window._hfSwapCandidateCount >= 3 && cooled) {
+                            shouldCapture = true;
+                            trigger = 'different_card_dhash';
+                            window._hfRetries = 0;
+                            window._hfLastAbsentMs = 0;
+                        }
+                    } else {
+                        window._hfSwapCandidateCount = 0;
+                    }
+                }
+            }
+        }
+
+        // Reuse the last settled tick before capture. Never sample after the swap cue.
+        const previous = window._hfPreviousCapture;
+        window._hfPreviousCapture = null;
+        if (!shouldCapture && m.cardPresent && m.motionMad <= 5.0 &&
+            (window._hfSettleCount >= 2 || window._hfSwapCandidateCount >= 2) &&
+            (attemptGap >= delay - 150 || (window._hfRetryBase && window._hfRetryFocus)) && stillMs >= settleMs - 90) {
+            const session = window._fieldRecording?.activeId();
+            // Retain the native settled pixels for one tick. Only encode a second
+            // JPEG when a placement fires, against the remaining wire budget.
+            const image = await captureSingleFrame(false, 0, window.handsFreeRotation, 1920, 1080, 0.94, false, true);
+            if (generation !== window._hfGeneration || epoch !== window._hfEpoch) return;
+            window._hfPreviousCapture = {image, session, time: now, hash: m.dhashHex, detail: m.fineDetail};
+        }
+        if (shouldCapture) {
+            const session = window._fieldRecording?.activeId();
+            const dataUrl = await captureSingleFrame(false, 0, window.handsFreeRotation, 1920, 1080, 0.94);
+            if (generation !== window._hfGeneration || epoch !== window._hfEpoch ||
+                !window.handsFreeEnabled || window.handsFreePaused) return;
+            if (!dataUrl || typeof emitEvent !== 'function') {
+                window._hfLastCaptureAt = now;
+                updateHudDom('Not queued', 'state-error', 'Capture failed · Check camera and connection', true);
+                return;
+            }
+            const stableTicks = Math.max(window._hfSettleCount, window._hfSwapCandidateCount);
+            window._hfRetryBase = null;
+            window._hfLastCaptureAt = performance.now();
+            window._hfAttempt = window._hfLastCaptureAt;
+            window._hfRetryTrigger = trigger;
+            window._hfLocked = m;
+            window._hfLockedTicks = 0;
+            window._hfLastMotion = null;
+            window._hfSawSweep = false;
+            window._hfState = 'locked';
+            window._hfSettleCount = 0;
+            window._hfDisruptionCount = 0;
+            window._hfSwapCandidateCount = 0;
+
+            window._hfAfterMotion = false;
+            updateHudDom('Checking', 'state-settling', 'Checking capture…', false);
+            if (typeof emitEvent === 'function') {
+                emitEvent('hands_free_frame', {
+                    attempt: window._hfAttempt,
+                    image_b64: dataUrl,
+                    previous_b64: previous?.image && _hammingHex64(previous.hash, m.dhashHex) <= 10 &&
+                                  performance.now() - previous.time < 250 &&
+                                  dataUrl.length < 940000 ? previous.image(940000 - dataUrl.length) : null,
+                    trigger: trigger,
+                    metrics: {
+                        browser_ms: now, epoch_ms: Date.now(), previous_ms: previous?.time,
+                        recording_session: session, previous_session: previous?.session,
+                        card_present: m.cardPresent,
+                        hidden: !!hidden, gap_ms: Math.round(gap), max_gap_ms: Math.round(gapMax),
+                        attempt_gap_ms: Number.isFinite(attemptGap) ? Math.round(attemptGap) : null,
+                        stable_ticks: stableTicks, raw_motion: m.rawMotionMad,
+                        motion_mad: m.motionMad,
+                        centroid: [m.cx, m.cy],
+                        bbox: m.bbox,
+                        dhash_hex: m.dhashHex,
+                        border_mad: borderMad,
+                        hist_delta: histDelta,
+                        mean_edge: m.meanEdge,
+                        luminance: m.luminance,
+                        boosted: m.boosted,
+                        absent_ms: window._hfLastAbsentMs || 0
+                    }
+                });
+                gapMax = 0;
+            }
+        }
+    };
+    // Prefer actual presented video frames. Keep one fallback clock for
+    // browsers without video callbacks and for suspended compositor updates.
+    if (videoSource?.requestVideoFrameCallback) {
+        const onFrame = () => {
+            if (generation !== window._hfGeneration) return;
+            window._hfVideoHandle = videoSource.requestVideoFrameCallback(onFrame);
+            return tick();
+        };
+        window._hfVideoSource = videoSource;
+        window._hfVideoHandle = videoSource.requestVideoFrameCallback(onFrame);
+    }
+    window.handsFreeTimer = setInterval(tick, 75);
+}
+
+function stopHandsFreeLoop() {
+    const warning = typeof document !== 'undefined' && document.getElementById?.('hf-timing-warning');
+    if (warning) warning.textContent = '';
+    window._hfGeneration = (window._hfGeneration || 0) + 1;
+    if (window._hfVideoSource && window._hfVideoHandle != null) {
+        window._hfVideoSource.cancelVideoFrameCallback?.(window._hfVideoHandle);
+        window._hfVideoHandle = null;
+        window._hfVideoSource = null;
+    }
+    window.handsFreeActive = false;
+    if (window.handsFreeTimer) {
+        clearInterval(window.handsFreeTimer);
+        window.handsFreeTimer = null;
+    }
+    resetHandsFreeState();
 }
 
 async function startCamera(deviceId) {
@@ -142,6 +854,18 @@ async function startCamera(deviceId) {
         window.scannerVideo.srcObject = window.scannerStream;
         await window.scannerVideo.play();
 
+        // Monitor unexpected camera disconnects
+        window.scannerStream.getVideoTracks().forEach(track => {
+            track.onended = () => {
+                stopHandsFreeLoop();
+                playScanChime('error');
+                updateHudDom('Camera Error', 'state-error', 'Camera disconnected · Session data safely persisted', true);
+                if (typeof emitEvent === 'function') {
+                    emitEvent('hands_free_camera_error', { reason: 'track_ended' });
+                }
+            };
+        });
+
         attachDebugStream();
 
         if (window.overlayCanvas) {
@@ -149,9 +873,16 @@ async function startCamera(deviceId) {
             window.overlayCanvas.height = window.scannerVideo.videoHeight;
         }
 
+        if (window.handsFreeEnabled) {
+            startHandsFreeLoop();
+        }
         return true;
     } catch (err) {
         console.error("Error accessing camera:", err);
+        updateHudDom('Camera Error', 'state-error', 'Camera access denied or unavailable · Check permissions', true);
+        if (typeof emitEvent === 'function') {
+            emitEvent('hands_free_camera_error', { reason: String(err) });
+        }
         return false;
     }
 }
@@ -179,6 +910,8 @@ function initDebugStream() {
 }
 
 function stopCamera() {
+    window._fieldRecording?.stop("camera_stop");
+    stopHandsFreeLoop();
     window.isStreaming = false;
     if (window.streamInterval) {
         clearInterval(window.streamInterval);
@@ -192,7 +925,9 @@ function stopCamera() {
     if (window.debugVideo) {
         window.debugVideo.srcObject = null;
     }
+    window.scannerStream = null;
     clearOverlay();
+    updateHudDom('Waiting', 'state-waiting', 'Camera stopped · Start camera to resume scanning', false);
 }
 
 function drawOverlay(points) {
@@ -231,14 +966,14 @@ async function getVideoDevices() {
     }
 }
 
-async function captureSingleFrame(showOverlay = false, duration = 1000, rotation = 0) {
+async function captureSingleFrame(showOverlay = false, duration = 1000, rotation = 0, maxWidth = 1280, maxHeight = 720, quality = 0.82, telemetry = false, deferEncoding = false) {
+    const metrics = telemetry ? {recording_session: window._fieldRecording?.activeId(),
+        browser_ms: performance.now(), epoch_ms: Date.now()} : null;
     let videoSource = window.scannerVideo;
-    let usingDebug = false;
 
     if (!videoSource || videoSource.readyState < 2) {
         if (window.debugVideo && window.debugVideo.readyState >= 2) {
              videoSource = window.debugVideo;
-             usingDebug = true;
         } else {
              return null;
         }
@@ -246,7 +981,6 @@ async function captureSingleFrame(showOverlay = false, duration = 1000, rotation
         if (videoSource.paused || videoSource.ended) {
              if (window.debugVideo && window.debugVideo.readyState >= 2) {
                  videoSource = window.debugVideo;
-                 usingDebug = true;
              }
         }
     }
@@ -259,16 +993,35 @@ async function captureSingleFrame(showOverlay = false, duration = 1000, rotation
         }
     }
 
+    const srcW = videoSource.videoWidth || 1280;
+    const srcH = videoSource.videoHeight || 720;
+    const scale = Math.min(1.0, maxWidth / srcW, maxHeight / srcH);
+    const dstW = Math.max(1, Math.round(srcW * scale));
+    const dstH = Math.max(1, Math.round(srcH * scale));
+
     const canvas = document.createElement('canvas');
-    canvas.width = videoSource.videoWidth;
-    canvas.height = videoSource.videoHeight;
-    canvas.getContext('2d').drawImage(videoSource, 0, 0);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.95);
+    canvas.width = dstW;
+    canvas.height = dstH;
+    canvas.getContext('2d').drawImage(videoSource, 0, 0, dstW, dstH);
+    // Socket.IO accepts 1 MB per message. Leave room for event metadata,
+    // compressing the same settled pixels instead of sampling another frame.
+    const encode = budget => {
+        for (const q of [quality, 0.86, 0.74, 0.55, 0.35, 0.2]) {
+            if (q > quality) continue;
+            const jpeg = canvas.toDataURL('image/jpeg', q);
+            if (jpeg.length <= budget) return jpeg;
+        }
+        return null;
+    };
+    if (deferEncoding) return encode;
+    const dataUrl = encode(940000);
+    if (!dataUrl) return null;
 
     if (showOverlay) {
         showScanOverlay(dataUrl, duration, rotation);
     }
 
+    if (telemetry) return {image_b64: dataUrl, metrics};
     return dataUrl;
 }
 
@@ -302,13 +1055,14 @@ function showScanOverlay(imageData, duration, rotation) {
         }, duration);
     };
 
-    overlay.style.transform = 'rotate(' + rotation + 'deg)';
+    fitCameraMedia(overlay, rotation);
 
     // Set the new image data, which will trigger onload
     overlay.src = imageData;
 }
 
 function reattachScannerVideo() {
+    setRotation(window.handsFreeRotation);
     window.scannerVideo = document.getElementById('scanner-video');
     window.overlayCanvas = document.getElementById('overlay-canvas');
     if (window.overlayCanvas) {
@@ -325,30 +1079,81 @@ function reattachScannerVideo() {
     }
 }
 
-function setRotation(deg) {
-    const v1 = document.getElementById('scanner-video');
-    const v2 = document.getElementById('debug-video');
-    const overlay = document.getElementById('scan-overlay');
-    const transform = 'rotate(' + deg + 'deg)';
-    if (v1) v1.style.transform = transform;
-    if (v2) v2.style.transform = transform;
-    if (overlay) overlay.style.transform = transform;
+function fitCameraMedia(element, deg) {
+    if (!element) return;
+    // Swap the box before rotating it. Container units follow a resize or
+    // hidden tab becoming visible without measuring a zero-size viewport.
+    const sideways = deg === 90 || deg === 270;
+    Object.assign(element.style, {
+        position: 'absolute', top: '50%', left: '50%', objectFit: 'contain',
+        width: sideways ? '100cqh' : '100cqw',
+        height: sideways ? '100cqw' : '100cqh',
+        maxWidth: 'none', maxHeight: 'none',
+        transform: 'translate(-50%, -50%) rotate(' + deg + 'deg)'
+    });
 }
 
-// Global Hotkey for Spacebar to trigger Live Scan
-document.addEventListener('keydown', (e) => {
-    if (e.code === 'Space') {
-        const target = e.target;
-        // Avoid triggering if user is typing in an input or focused on a button/link
-        if (target.matches('input, textarea, select, button, a, [contenteditable]')) {
-             return;
-        }
+function fitCameraReticle() {
+    const video = document.getElementById('scanner-video');
+    const reticle = document.getElementById('scan-reticle');
+    if (!video || !reticle) return;
+    // The gate samples the unrotated source. Fit its central 56% by 84%
+    // inside the visible image, excluding letterboxing at any viewport size.
+    const ratio = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
+    const sideways = window.handsFreeRotation === 90 || window.handsFreeRotation === 270;
+    const aspect = sideways ? 1 / ratio : ratio;
+    const width = sideways ? 84 : 56;
+    const height = sideways ? 56 : 84;
+    reticle.style.width = 'min(' + width + 'cqw, ' + (width * aspect) + 'cqh)';
+    reticle.style.height = 'min(' + height + 'cqh, ' + (height / aspect) + 'cqw)';
+}
 
+function setRotation(deg) {
+    window.handsFreeRotation = deg;
+    for (const id of ['scanner-video', 'debug-video', 'scan-overlay', 'overlay-canvas']) {
+        fitCameraMedia(document.getElementById(id), deg);
+    }
+    const video = document.getElementById('scanner-video');
+    if (video) {
+        video.addEventListener('resize', fitCameraReticle);
+        video.addEventListener('loadedmetadata', fitCameraReticle);
+        fitCameraReticle();
+    }
+}
+
+// Global Hotkeys: Space (Pause/Resume or Live Scan), F (+1 Force Copy), Z (Undo Last)
+document.addEventListener('keydown', (e) => {
+    const target = e.target;
+    if (target && target.matches && target.matches('input, textarea, select, button, a, [contenteditable]')) {
+        return;
+    }
+
+    if (e.repeat) return;
+    if (e.code === 'Space') {
+        const pauseBtn = document.getElementById('btn-handsfree-pause');
+        if (window.handsFreeActive && pauseBtn && pauseBtn.offsetParent !== null) {
+            e.preventDefault();
+            pauseBtn.click();
+            return;
+        }
         const btn = document.getElementById('btn-live-scan');
-        // Check if button exists and is visible (offsetParent is null if hidden/display:none)
         if (btn && btn.offsetParent !== null) {
-            e.preventDefault(); // Prevent scrolling
+            e.preventDefault();
             btn.click();
+        }
+    } else if (e.key === 'f' || e.key === 'F') {
+        const forceBtn = document.getElementById('btn-force-copy');
+        if (forceBtn && forceBtn.offsetParent !== null) {
+            e.preventDefault();
+            forceBtn.click();
+        }
+    } else if (e.key === 'z' || e.key === 'Z') {
+        if (!e.ctrlKey && !e.metaKey) {
+            const undoBtn = document.getElementById('btn-undo-scan');
+            if (undoBtn && undoBtn.offsetParent !== null) {
+                e.preventDefault();
+                undoBtn.click();
+            }
         }
     }
 });
@@ -359,6 +1164,11 @@ JS_IDLE_REDIRECT_CODE = """
 <script>
 let idleTime = 0;
 const idleInterval = setInterval(() => {
+    // Suspend idle redirect while hands-free scanning is active (supports 500-1000+ card sessions)
+    if (window.handsFreeActive) {
+        idleTime = 0;
+        return;
+    }
     idleTime++;
     if (idleTime >= 60) {
         window.location.href = '/';
@@ -393,16 +1203,48 @@ class ScanPage:
         self.stop_btn = None
         self.is_active = False
         self.default_condition = "Near Mint"
+        self.temp_scans_path = "data/scans/scans_temp.json"
+
+        # Hands-Free Continuous Scanning State & #543 Review Queue Hook
+        self.state_machine = CardReplacementStateMachine()
+        from src.services.scanner.capture_gate import CaptureGate
+        self._hf_last_attempt = -1.0
+        self.capture_gate = CaptureGate()  # one capture per card placement (#626)
+        self.slot_tracker = SessionSlotTracker(
+            enabled=bool(ui_state.get('scan_auto_slot', False)),
+            page=int(ui_state.get('scan_slot_page', 1)),
+            slot=int(ui_state.get('scan_slot_num', 1)),
+            slots_per_page=int(ui_state.get('scan_slots_per_page', 9)),
+        )
+        self.hands_free_enabled = bool(ui_state.get('scan_hands_free', True))
+        self.hands_free_paused = False
+        self.chime_enabled = bool(ui_state.get('scan_chime_enabled', True))
+        self.camera_running = False
+        self.camera_error: Optional[str] = None
+        self.hud_state: str = "Waiting"
+        self.last_ack_message: str = "Place a card inside the reticle to auto-capture."
+        self.capture_previews = CapturePreviews()
+        self.review_queue = ReviewQueueService(storage_path="data/review_queue.json")
+        self.pending_review_count: int = self.review_queue.pending_count()
+        self.review_panel: Optional[UncertaintyReviewPanel] = None
+        self.tabs = None
+        self.review_tab_name: str = "Review Queue"
+        self._hud_badge_el = None
+        self._hud_toast_el = None
 
         # Load Configuration
         self.config = config_manager.load_config()
 
         # Initialize UI state from config
+        self.hybrid_scan = self.config.get('hybrid_scan', sys.platform == 'darwin')
+        self.hybrid_thorough = self.config.get('hybrid_thorough', False)
+        self.hybrid_qwen = False  # Explicit opt-in on each page. Never persist image sharing.
         self.ocr_tracks = self.config.get('ocr_tracks', ['doctr'])
         if not self.ocr_tracks:
             self.ocr_tracks = ['doctr']
         self.selected_track = self.ocr_tracks[0]
 
+        self.stack_mode = False
         self.preprocessing_mode = self.config.get('preprocessing_mode', 'classic')
         self.art_match_yolo = self.config.get('art_match_yolo', True)
         self.ambiguity_threshold = self.config.get('ambiguity_threshold', 10.0)
@@ -419,8 +1261,8 @@ class ScanPage:
         self.debug_report = {}
         self.debug_loading = False
         self.latest_capture_src = None
-        self.watchdog_counter = 0
-        self.consumer_timer = None
+        self._processed_captures = 0
+        self._last_placement_id = None
 
         # UI State Persistence
         self.expansion_states = {}
@@ -503,10 +1345,10 @@ class ScanPage:
                  ui.label('DEFAULTS').classes('oy-label mr-2')
                  ui.select(['EN', 'DE', 'FR', 'IT', 'ES', 'PT', 'JP', 'KR'], label='Lang',
                            value=self.default_language,
-                           on_change=lambda e: [setattr(self, 'default_language', e.value), persistence.save_ui_state({'scan_default_lang': e.value})]).props('dense options-dense borderless').classes('w-16')
+                           on_change=lambda e: [setattr(self, 'default_language', e.value), persistence.save_ui_state({'scan_default_lang': e.value})]).props('dense options-dense borderless').classes('w-20')  # w-16 cut the value to "E"
                  ui.select(CARD_CONDITIONS, label='Cond',
                            value=self.default_condition,
-                           on_change=lambda e: [setattr(self, 'default_condition', e.value), persistence.save_ui_state({'scan_default_cond': e.value})]).props('dense options-dense borderless').classes('w-28')
+                           on_change=lambda e: [setattr(self, 'default_condition', e.value), persistence.save_ui_state({'scan_default_cond': e.value})]).props('dense options-dense borderless').classes('w-36')  # fits "Near Mint"
 
                  # Ensure value is in options to prevent ValueError on render
                  if self.default_storage not in self.target_storage_options:
@@ -515,11 +1357,319 @@ class ScanPage:
                  ui.select(self.target_storage_options, label='Storage',
                            value=self.default_storage,
                            on_change=lambda e: [setattr(self, 'default_storage', e.value), persistence.save_ui_state({'scan_default_storage': e.value})]).props('dense options-dense borderless').classes('w-32')
+                 ui.checkbox('1st Ed', value=self.default_first_ed,
+                             on_change=lambda e: [setattr(self, 'default_first_ed', e.value), persistence.save_ui_state({'scan_default_first': e.value})]).props('dense').classes('text-xs')
+                 ui.checkbox('Auto-slot', value=self.slot_tracker.enabled,
+                             on_change=self.on_auto_slot_toggle).props('dense').classes('text-xs')
 
-             # Right: Export & Commit
+             # Right: Export, Clear Session & Commit
              with ui.row().classes('items-center gap-2'):
-                 ui.button('EXPORT', on_click=self.export_scans).props('color=info icon=download').classes('font-bold px-4')
-                 ui.button('COMMIT', on_click=self.commit_cards).props('color=positive icon=save').classes('font-bold px-6')
+                 ui.button('EXPORT', on_click=self.export_scans).props('color=info icon=download dense').classes('font-bold px-3 scan-hud-btn')
+                 ui.button('CLEAR', on_click=self.on_clear_session_click).props('color=negative outline icon=delete_sweep dense').classes('font-bold px-3 scan-hud-btn')
+                 ui.button('COMMIT', on_click=self.commit_cards).props('color=positive icon=save dense').classes('font-bold px-5 scan-hud-btn')
+
+    def get_session_card_count(self) -> int:
+        """Total physical cards currently staged in recent_collection."""
+        total = 0
+        for card in self.recent_collection.cards:
+            for variant in card.variants:
+                for entry in variant.entries:
+                    total += int(entry.quantity)
+        return total
+
+    async def _persist_slot_state_async(self):
+        """Persists SessionSlotTracker page/slot/enabled off the event loop for crash recovery."""
+        try:
+            await run.io_bound(
+                persistence.save_ui_state,
+                {
+                    'scan_auto_slot': self.slot_tracker.enabled,
+                    'scan_slot_page': self.slot_tracker.page,
+                    'scan_slot_num': self.slot_tracker.slot,
+                },
+            )
+        except Exception as e:
+            logger.error(f"Failed to persist slot state: {e}")
+
+    async def on_auto_slot_toggle(self, e):
+        self.slot_tracker.enabled = bool(e.value)
+        await self._persist_slot_state_async()
+        self.render_session_stats.refresh()
+
+    @ui.refreshable
+    def render_session_stats(self):
+        total_cards = self.get_session_card_count()
+        with ui.grid(columns=3).classes('w-full gap-2'):
+            with ui.card().classes('p-2 bg-gray-900 border border-gray-700 text-center'):
+                ui.label(str(total_cards)).classes('text-xl font-bold text-green-400 leading-tight')
+                ui.label('SESSION CARDS').classes('text-[10px] tracking-wider text-gray-400 uppercase')
+            with ui.card().classes('p-2 bg-gray-900 border border-gray-700 text-center cursor-pointer').on('click', self.open_review_queue_tab):
+                ui.label(str(self.pending_review_count)).classes('text-xl font-bold text-amber-300 leading-tight')
+                ui.label('PENDING REVIEW').classes('text-[10px] tracking-wider text-gray-400 uppercase')
+            with ui.card().classes('p-2 bg-gray-900 border border-gray-700 text-center'):
+                slot_text = self.slot_tracker.label() if self.slot_tracker.enabled else 'Off'
+                ui.label(slot_text).classes('text-xl font-bold text-purple-300 leading-tight font-mono')
+                ui.label('NEXT SLOT').classes('text-[10px] tracking-wider text-gray-400 uppercase')
+
+    @ui.refreshable
+    def render_hands_free_hud_bar(self):
+        badge_class_map = {
+            "Waiting": "state-waiting",
+            "Settling": "state-settling",
+            "Captured": "state-captured",
+            "Locked — Swap Card": "state-locked",
+            "Paused": "state-paused",
+            "Camera Error": "state-error",
+        }
+        b_cls = badge_class_map.get(self.hud_state, "state-waiting")
+        with ui.row().classes('w-full items-center justify-between gap-2 px-3 py-2 rounded border border-gray-700 scan-hud-top flex-wrap'):
+            with ui.row().classes('items-center gap-2 flex-wrap'):
+                ui.html(
+                    f'<span id="hud-state-badge" class="scan-state-badge {b_cls}" role="status" aria-live="polite">{self.hud_state}</span>',
+                    sanitize=False,
+                )
+                ui.switch('Stack mode', value=self.stack_mode,
+                          on_change=lambda e: setattr(self, 'stack_mode', bool(e.value))).props('dense color=purple').tooltip(
+                    'After motion, review uncertain replacements. For same-art copies, clear the reticle or press F.'
+                )
+                ui.switch('Hands-Free', value=self.hands_free_enabled, on_change=self.on_hands_free_toggle).props('dense color=purple').classes('text-xs text-white')
+
+            with ui.row().classes('items-center gap-1 flex-wrap'):
+                chime_icon = 'volume_up' if self.chime_enabled else 'volume_off'
+                ui.button(
+                    'Chime' if self.chime_enabled else 'Muted',
+                    icon=chime_icon,
+                    on_click=self.toggle_chime,
+                ).props('flat dense size=sm color=white').classes('scan-hud-btn')
+
+                pause_label = 'Resume [Space]' if self.hands_free_paused else 'Pause [Space]'
+                pause_icon = 'play_arrow' if self.hands_free_paused else 'pause'
+                ui.button(
+                    pause_label,
+                    icon=pause_icon,
+                    on_click=self.toggle_hands_free_pause,
+                ).props('flat dense size=sm color=warning id=btn-handsfree-pause').classes('scan-hud-btn')
+
+                ui.button(
+                    '+1 Force Copy [F]',
+                    icon='add_circle',
+                    on_click=self.force_copy_scan,
+                ).props('dense size=sm color=purple id=btn-force-copy').classes('font-bold px-2 scan-hud-btn')
+
+                ui.button(
+                    'Undo [Z]',
+                    icon='undo',
+                    on_click=self.undo_last_action,
+                ).props('flat dense size=sm color=white id=btn-undo-scan').classes('scan-hud-btn')
+
+    def _sync_js_hands_free_config(self):
+        try:
+            en = 'true' if self.hands_free_enabled else 'false'
+            pa = 'true' if self.hands_free_paused else 'false'
+            ch = 'true' if self.chime_enabled else 'false'
+            ui.run_javascript(f'setHandsFreeConfig({en}, {pa}, {ch}, {int(self.rotation)})')
+        except Exception:
+            pass
+
+    def on_hands_free_toggle(self, e):
+        self.hands_free_enabled = bool(e.value)
+        persistence.save_ui_state({'scan_hands_free': self.hands_free_enabled})
+        self._sync_js_hands_free_config()
+        if self.camera_running:
+            if self.hands_free_enabled:
+                ui.run_javascript('startHandsFreeLoop()')
+            else:
+                ui.run_javascript('stopHandsFreeLoop()')
+        self.render_hands_free_hud_bar.refresh()
+
+    def toggle_chime(self):
+        self.chime_enabled = not self.chime_enabled
+        persistence.save_ui_state({'scan_chime_enabled': self.chime_enabled})
+        self._sync_js_hands_free_config()
+        self.render_hands_free_hud_bar.refresh()
+
+    def toggle_hands_free_pause(self):
+        self.hands_free_paused = not self.hands_free_paused
+        self.hud_state = "Paused" if self.hands_free_paused else "Waiting"
+        self._sync_js_hands_free_config()
+        self.render_hands_free_hud_bar.refresh()
+
+    async def on_clear_session_click(self):
+        count = self.get_session_card_count()
+        if count == 0:
+            ui.notify("Session is already empty.", type='info')
+            return
+        with ui.dialog() as d, ui.card():
+            ui.label(f"Clear all {count} staged cards from this session?").classes('text-lg font-bold')
+            ui.label("Committed collections will not be affected.").classes('text-xs text-gray-400')
+            with ui.row().classes('justify-end gap-2 mt-2'):
+                ui.button("Cancel", on_click=d.close).props('flat')
+                async def confirm():
+                    d.close()
+                    await self.clear_session()
+                ui.button("Clear Session", on_click=confirm).props('color=negative')
+        d.open()
+
+    @ui.refreshable
+    def render_review_cta(self):
+        cnt = self.pending_review_count
+        desktop_lbl = f'Review Queue ({cnt})' if cnt else 'Review Queue'
+        mobile_lbl = f'Review ({cnt})' if cnt else 'Review'
+        ui.button(
+            desktop_lbl,
+            icon='fact_check',
+            on_click=self.open_review_queue_tab,
+        ).props('outline dense color=warning').classes('scan-hide-mobile scan-hud-btn')
+        ui.button(
+            mobile_lbl,
+            icon='fact_check',
+            on_click=self.open_review_queue_tab,
+        ).props('outline dense size=sm color=warning').classes('scan-show-mobile scan-hud-btn')
+
+    def open_review_queue_tab(self):
+        if self.tabs is not None:
+            self.tabs.set_value(self.review_tab_name)
+        if self.review_panel is not None:
+            self.review_panel.refresh()
+
+    def on_review_queue_changed(self, pending_count: int):
+        self.pending_review_count = int(pending_count)
+        try:
+            self.render_session_stats.refresh()
+        except Exception:
+            pass
+        try:
+            self.render_review_cta.refresh()
+        except Exception:
+            pass
+
+    def _normalize_review_resolution_params(self, res: ReviewResolution) -> Dict[str, Any]:
+        """Normalizes ReviewResolution fields identically for ADD and REMOVE rollback symmetry."""
+        api_card = ygo_service.get_card(res.card_id)
+        if not api_card:
+            api_card = ApiCard(id=res.card_id, name=res.name, type="", frameType="", desc="")
+        storage_loc = res.storage_location if res.storage_location not in ("",) else None
+        return {
+            "api_card": api_card,
+            "set_code": res.set_code,
+            "rarity": res.rarity,
+            "language": res.language or self.default_language or "EN",
+            "quantity": max(1, int(res.quantity)),
+            "condition": res.condition or self.default_condition,
+            "first_edition": bool(res.first_edition),
+            "image_id": res.image_id,
+            "variant_id": res.variant_id,
+            "storage_location": storage_loc,
+        }
+
+    def _apply_review_resolution(self, res: ReviewResolution, mode: str) -> bool:
+        """Symmetrically applies (ADD) or reverses (REMOVE) a ReviewResolution on recent_collection."""
+        if not res.card_id:
+            return False
+        params = self._normalize_review_resolution_params(res)
+        changed = CollectionEditor.apply_change(
+            collection=self.recent_collection,
+            api_card=params["api_card"],
+            set_code=params["set_code"],
+            rarity=params["rarity"],
+            language=params["language"],
+            quantity=params["quantity"],
+            condition=params["condition"],
+            first_edition=params["first_edition"],
+            image_id=params["image_id"],
+            variant_id=params["variant_id"],
+            mode=mode,
+            storage_location=params["storage_location"],
+        )
+        if mode == "ADD":
+            self._update_entry_timestamp(
+                res.card_id,
+                {
+                    "set_code": params["set_code"],
+                    "rarity": params["rarity"],
+                    "condition": params["condition"],
+                    "language": params["language"],
+                    "first_edition": params["first_edition"],
+                },
+                datetime.now().isoformat(),
+            )
+            self.slot_tracker.advance()
+        elif mode == "REMOVE":
+            self.slot_tracker.rewind()
+        return bool(changed)
+
+    async def on_review_resolved(self, resolutions: List[ReviewResolution]):
+        """Commits resolved review items directly into the active scan session."""
+        if not resolutions:
+            return
+        added_names: List[str] = []
+        for res in resolutions:
+            if not res.card_id:
+                continue
+            queue = getattr(self, "review_queue", None)
+            item = queue.get_item(res.item_id) if queue is not None else None
+            # A local-language reference is a comparison, not authority to
+            # publish a new printing to the global catalog.
+            if not (item and (item.raw_metadata.get("hybrid") or {}).get("localized")):
+                await self._ensure_global_variant_exists(res.to_collection_payload())
+            self._apply_review_resolution(res, mode="ADD")
+            added_names.append(res.name)
+        await self.save_recent_scans_async()
+        await self._persist_slot_state_async()
+        await self.load_data()
+        rq = getattr(self, 'review_queue', None)
+        if rq is not None:
+            await run.io_bound(rq.commit_resolved, [r.item_id for r in resolutions])
+            self.pending_review_count = rq.pending_count()
+        self.on_review_queue_changed(self.pending_review_count)
+        if len(added_names) == 1:
+            ui.notify(f"Added: {added_names[0]}", type='positive')
+        elif len(added_names) > 1:
+            ui.notify(f"Added {len(added_names)} resolved cards.", type='positive')
+
+    async def on_review_undo_resolutions(self, resolutions: List[ReviewResolution]):
+        """Reverses collection/session additions when a review resolution is undone."""
+        if not resolutions:
+            return
+        for res in resolutions:
+            self._apply_review_resolution(res, mode="REMOVE")
+        await self.save_recent_scans_async()
+        await self._persist_slot_state_async()
+        await self.load_data()
+        rq = getattr(self, 'review_queue', None)
+        if rq is not None:
+            self.pending_review_count = rq.pending_count()
+        self.on_review_queue_changed(self.pending_review_count)
+
+    async def clear_session(self):
+        self.recent_collection = Collection(name="Recent Scans")
+        self.state_machine.reset()
+        rq = getattr(self, 'review_queue', None)
+        self.pending_review_count = rq.pending_count() if rq is not None else 0
+        self.slot_tracker.page = 1
+        self.slot_tracker.slot = 1
+        await self.save_recent_scans_async()
+        await self._persist_slot_state_async()
+        await self.load_data()
+        self.render_session_stats.refresh()
+        try:
+            self.render_review_cta.refresh()
+        except Exception:
+            pass
+        ui.notify("Scan session cleared.", type='info')
+
+    def on_camera_error(self, payload: Dict[str, Any]):
+        reason = (payload or {}).get('reason', 'Camera stream interrupted')
+        self.camera_running = False
+        self.camera_error = str(reason)
+        self.hud_state = "Camera Error"
+        self.last_ack_message = f"Camera Error: {self.camera_error} · Session data safely saved."
+        if self.start_btn:
+            self.start_btn.visible = True
+        if self.stop_btn:
+            self.stop_btn.visible = False
+        self.render_hands_free_hud_bar.refresh()
+        ui.notify("Camera disconnected — session progress is safely saved.", type='negative')
 
     async def load_target_collection_storage(self):
         if not self.target_collection_file:
@@ -544,10 +1694,11 @@ class ScanPage:
 
     @ui.refreshable
     def render_recent_scans_header(self):
-        with ui.row().classes('w-full p-2 bg-white/[.03] border-b border-white/10 items-center justify-between gap-2 flex-nowrap overflow-x-auto'):
+        # Wraps onto a second line when narrow (it was cramped at 1024 px).
+        with ui.row().classes('w-full p-2 bg-white/[.03] border-b border-white/10 items-center justify-between gap-2 flex-wrap'):
             ui.label('Recent Scans').classes('oy-display text-base font-semibold text-white whitespace-nowrap px-2')
 
-            with ui.row().classes('items-center gap-1 flex-nowrap'):
+            with ui.row().classes('items-center gap-1 flex-wrap'):
                 # Undo
                 ui.button(icon='undo', on_click=self.undo_last_action).props('flat dense color=white').tooltip("Undo last action")
 
@@ -563,7 +1714,7 @@ class ScanPage:
                     ui.checkbox('Storage', value=self.update_apply_storage,
                                 on_change=lambda e: [setattr(self, 'update_apply_storage', e.value), persistence.save_ui_state({'scan_update_apply_storage': e.value})]).props('dense size=xs').classes('text-[10px]')
 
-                ui.button("REMOVE ALL", on_click=self.on_remove_all_click).props('flat dense color=negative size=sm').classes('font-bold')
+                ui.button("REMOVE ALL", on_click=self.on_remove_all_click).props('flat dense color=negative size=sm').classes('font-bold whitespace-nowrap')
 
                 ui.separator().props('vertical')
 
@@ -702,7 +1853,7 @@ class ScanPage:
                  }
                  changelog_manager.log_change('scan_temp', mode, card_data, quantity)
 
-                 self.save_recent_scans()
+                 await self.save_recent_scans_async()
                  await self.load_data()
                  ui.notify('Entry updated.', type='positive')
 
@@ -755,7 +1906,7 @@ class ScanPage:
                 'storage_location': entry.storage_location
              }
              changelog_manager.log_change('scan_temp', 'REMOVE', card_data, 1)
-             self.save_recent_scans()
+             await self.save_recent_scans_async()
              await self.load_data()
              ui.notify(f"Removed 1x {entry.api_card.name}", type='info')
 
@@ -965,7 +2116,7 @@ class ScanPage:
             updated_count += qty
 
         if processed_changes:
-            self.save_recent_scans()
+            await self.save_recent_scans_async()
             changelog_manager.log_batch_change('scan_temp', f"Batch Update {len(processed_changes)} stacks", processed_changes)
             ui.notify(f"Updated {len(processed_changes)} entries", type='positive')
             await self.load_data()
@@ -1013,7 +2164,7 @@ class ScanPage:
             })
 
         if processed_changes:
-            self.save_recent_scans()
+            await self.save_recent_scans_async()
             changelog_manager.log_batch_change('scan_temp', f"Batch Remove {len(processed_changes)} entries", processed_changes)
             ui.notify(f"Removed {len(processed_changes)} entries", type='positive')
             await self.load_data()
@@ -1065,6 +2216,7 @@ class ScanPage:
         if self.undo_add_all_btn:
             self.undo_add_all_btn.visible = can_undo
 
+    @audited("Undo last change")
     async def undo_add_all(self):
         if not self.target_collection_file: return
 
@@ -1074,15 +2226,14 @@ class ScanPage:
             self.check_undo_add_all_availability()
             return
 
-        # Perform Undo
-        last_change = changelog_manager.undo_last_change(self.target_collection_file)
-
         try:
             target_collection = await run.io_bound(persistence.load_collection, self.target_collection_file)
 
-            # Revert on Target (Remove cards)
+            # Revert on Target (Remove cards); mark it undone only once saved (#600)
             UndoService.apply_inverse(target_collection, last_change)
-            await run.io_bound(persistence.save_collection, target_collection, self.target_collection_file)
+            with audit.batch("Undo add from scan", source="scan"):
+                await save_collection_from_ui(target_collection, self.target_collection_file)
+            changelog_manager.undo_last_change(self.target_collection_file)
 
             # Add cards back to Recent Scans
             changes = last_change.get('changes', [])
@@ -1115,7 +2266,7 @@ class ScanPage:
                  self._update_entry_timestamp(card_data.get('card_id'), card_data, timestamp)
                  count += qty
 
-            self.save_recent_scans()
+            await self.save_recent_scans_async()
             await self.load_data()
             ui.notify(f"Restored {count} cards to Recent Scans.", type='positive')
 
@@ -1127,6 +2278,8 @@ class ScanPage:
 
     def save_settings(self):
         """Saves current settings to config."""
+        self.config['hybrid_scan'] = self.hybrid_scan
+        self.config['hybrid_thorough'] = self.hybrid_thorough
         self.config['ocr_tracks'] = [self.selected_track]
         self.config['preprocessing_mode'] = self.preprocessing_mode
         self.config['art_match_yolo'] = self.art_match_yolo
@@ -1144,7 +2297,7 @@ class ScanPage:
 
     def load_recent_scans(self):
         """Loads scans from temp file, handling migration from list to Collection."""
-        temp_path = "data/scans/scans_temp.json"
+        temp_path = self.temp_scans_path
 
         if not os.path.exists(temp_path):
             self.recent_collection = Collection(name="Recent Scans")
@@ -1192,16 +2345,22 @@ class ScanPage:
             self.recent_collection = Collection(name="Recent Scans")
 
     def save_recent_scans(self):
-        """Saves current scanned collection to temp file."""
-        temp_path = "data/scans/scans_temp.json"
+        """Synchronous atomic save for non-async callers (migration/sync remove)."""
+        temp_path = self.temp_scans_path
         try:
-            os.makedirs(os.path.dirname(temp_path), exist_ok=True)
-            # Manually save since persistence.save_collection forces data/collections dir
             data = self.recent_collection.model_dump(mode='json')
-            with open(temp_path, 'w') as f:
-                json.dump(data, f, indent=2)
+            atomic_save_json(temp_path, data)
         except Exception as e:
             logger.error(f"Failed to save recent scans: {e}")
+
+    async def save_recent_scans_async(self):
+        """Non-blocking crash-safe atomic save via run.io_bound (keeps NiceGUI event loop responsive)."""
+        temp_path = self.temp_scans_path
+        try:
+            data = self.recent_collection.model_dump(mode='json')
+            await run.io_bound(atomic_save_json, temp_path, data)
+        except Exception as e:
+            logger.error(f"Failed to save recent scans asynchronously: {e}")
 
     async def init_cameras(self):
         try:
@@ -1218,9 +2377,6 @@ class ScanPage:
         """Callback for scanner events."""
         if not self.is_active: return
 
-        # Push state immediately
-        if event.snapshot:
-            self.debug_report = event.snapshot.model_dump()
         self.event_queue.put(event)
 
     async def on_card_confirmed(self, result_dict: Dict[str, Any]):
@@ -1295,14 +2451,18 @@ class ScanPage:
                     type="", frameType="", desc=""
                 )
 
-            # We need to inject the timestamp to ensure sorting works in recent list
-            # Since CollectionEntry doesn't have a dedicated timestamp, we misuse purchase_date or similar?
-            # User agreed to "Scan: Transform ... into a full fledged collection".
-            # I will reuse purchase_date as timestamp string
+            # The scan timestamp goes to CollectionEntry.scanned_at (#573); purchase_date
+            # is left for real purchase data. _update_entry_timestamp sets it after apply_change.
 
-            # Note: CollectionEditor doesn't let us pass purchase_date directly in apply_change easily without modifying it
-            # But CollectionEditor.apply_change returns True/False.
-            # I might need to find the entry and update it.
+            first_ed = bool(result_dict.get('first_edition') or
+                            (self.default_first_ed and not result_dict.get('hybrid_verified')))
+            cond = result_dict.get('condition') or self.default_condition
+            storage_loc = (
+                result_dict['storage_location']
+                if 'storage_location' in result_dict
+                else self.default_storage
+            )
+            qty = max(1, int(result_dict.get('quantity', 1)))
 
             added = CollectionEditor.apply_change(
                 collection=self.recent_collection,
@@ -1310,13 +2470,13 @@ class ScanPage:
                 set_code=result_dict.get('set_code'),
                 rarity=result_dict.get('rarity'),
                 language=result_dict.get('language', 'EN'),
-                quantity=1,
-                condition=self.default_condition,
-                first_edition=result_dict.get('first_edition', False),
+                quantity=qty,
+                condition=cond,
+                first_edition=first_ed,
                 image_id=result_dict.get('image_id'),
                 variant_id=result_dict.get('variant_id'),
                 mode='ADD',
-                storage_location=self.default_storage
+                storage_location=storage_loc
             )
 
             # Post-update: Find the entry and set timestamp if added
@@ -1335,13 +2495,13 @@ class ScanPage:
                 'set_code': result_dict.get('set_code'),
                 'rarity': result_dict.get('rarity'),
                 'language': result_dict.get('language', 'EN'),
-                'condition': self.default_condition,
-                'first_edition': result_dict.get('first_edition', False),
+                'condition': cond,
+                'first_edition': first_ed,
                 'variant_id': result_dict.get('variant_id'),
                 'image_id': result_dict.get('image_id'),
-                'storage_location': self.default_storage
+                'storage_location': storage_loc
             }
-            changelog_manager.log_change('scan_temp', 'ADD', card_data, 1)
+            changelog_manager.log_change('scan_temp', 'ADD', card_data, qty)
 
             # Force timestamp update on the entry we just added/updated
             # Use shared helper
@@ -1350,91 +2510,170 @@ class ScanPage:
                 {
                     'set_code': result_dict.get('set_code'),
                     'rarity': result_dict.get('rarity'),
-                    'condition': self.default_condition,
+                    'condition': cond,
                     'language': result_dict.get('language', 'EN'),
-                    'first_edition': result_dict.get('first_edition', False)
+                    'first_edition': first_ed
                 },
                 datetime.now().isoformat()
             )
 
-            self.save_recent_scans()
+            self.slot_tracker.advance()
+            await self.save_recent_scans_async()
+            await self._persist_slot_state_async()
             await self.load_data()
+            self.render_session_stats.refresh()
             ui.notify(f"Added: {result_dict.get('name')}", type='positive')
+
+    async def handle_scan_result(self, res: Dict[str, Any]) -> str:
+        """
+        Routes a completed scan result non-blockingly:
+        - `no_card_detected` -> resets HUD to Waiting
+        - uncertain (`auto_accept=False`, `ambiguity_flag=True`, `ambiguous_rarity`, etc.) ->
+          enqueues into `ReviewQueueService` with a non-blocking toast & HUD badge increment
+        - high-confidence (`auto_accept=True` and no ambiguity) -> auto-accepts immediately
+        """
+        logger.info(
+            "UI Received Result: %s, Ambiguous: %s, AutoAccept: %s",
+            res.get('set_code'),
+            res.get('ambiguity_flag'),
+            res.get('auto_accept'),
+        )
+
+        retry = res.get("retry_review_id")
+        if retry:
+            # Even a successful retry belongs exclusively to its original row.
+            previews = getattr(self, "capture_previews", None)
+            if previews:
+                previews.take(res.pop("preview_key", None))
+            panel = getattr(self, "review_panel", None)
+
+            def editing():
+                return (panel and panel.focused_item_id == retry and
+                        (panel.manual_expanded or panel._manual_override_active or
+                         getattr(panel, "_scan_choice", None) is not None or
+                         getattr(getattr(self, "tabs", None), "value", None) ==
+                         getattr(self, "review_tab_name", "Review Queue")))
+
+            if (not res.get("from_placement") or editing() or
+                    res.get("placement_index") != self.capture_gate.accepted):
+                return "ignored_retry"
+            item = await run.io_bound(lambda: self.review_queue.improve_from_retry(retry, res))
+            if not item:
+                return "ignored_retry"
+            if panel and not editing():
+                if panel.focused_item_id == retry:
+                    panel._sync_override_from_item(item)
+                panel.refresh()
+            ui.notify(f"Second pass · {item.name} updated in review", type="info")
+            return "updated_review"
+
+        if res.get("from_placement"):
+            current = res.get("card_id")
+            if current and current == getattr(self, "_last_placement_id", None) and not res.get("hybrid"):
+                # Different poses can defeat the image lock. A second identity
+                # is a suggestion only, including results of deferred lookups.
+                require_individual_confirmation(res, "same_card_again")
+            if current:
+                self._last_placement_id = current
+
+        previews = getattr(self, "capture_previews", None)
+        thumbnail = previews.take(res.pop("preview_key", None),
+                                  recovered=res.get("review_reason") == "recovered_scan") if previews else None
+        if res.get('no_card_detected'):
+            self.hud_state = "Waiting"
+            try:
+                self.render_hands_free_hud_bar.refresh()
+            except Exception:
+                pass
+            return "no_card"
+
+        needs_review, reason, _detail = should_route_to_review(res)
+        if needs_review:
+            rq = getattr(self, 'review_queue', None)
+            if rq is None:
+                self.review_queue = ReviewQueueService(storage_path="data/review_queue.json")
+                rq = self.review_queue
+
+            item = await run.io_bound(
+                lambda: rq.enqueue_scan_result(
+                    res,
+                    thumbnail_bytes=thumbnail,
+                    source_detail="upload" if res.get("uploaded") else (
+                        "hands_free" if res.get("from_placement") else "live_scan"),
+                    default_condition=getattr(self, 'default_condition', 'Near Mint'),
+                    default_storage=getattr(self, 'default_storage', None),
+                    default_language=getattr(self, 'default_language', 'EN'),
+                    default_first_ed=bool(getattr(self, 'default_first_ed', False)),
+                )
+            )
+            if (res.get("from_placement") and res.get("placement_index") and
+                    ReviewQueueService.can_retry(item) and
+                    self.capture_gate.arm_unknown(res["placement_index"], item.id)):
+                attempt = getattr(self, "_hf_last_attempt", -1)
+                ui.run_javascript(f"retryHandsFreeCapture({json.dumps(attempt)}, 'Reading again')")
+            self.pending_review_count = rq.pending_count()
+            self.last_ack_message = (
+                f"Queued for Review ({self.pending_review_count}): {item.name} ({reason})"
+            )
+            self.on_review_queue_changed(self.pending_review_count)
+            panel = getattr(self, 'review_panel', None)
+            if panel is not None and getattr(getattr(self, "tabs", None), "value", None) == self.review_tab_name:
+                panel.refresh()
+            ui.notify(
+                f"Queued for Review ({self.pending_review_count}): {item.name}",
+                type='warning',
+                timeout=3500,
+            )
+            if getattr(item, "frame_save_failed", False) or (previews and not thumbnail):
+                ui.notify("Review item saved without a persistent camera frame.", type="warning")
+            return "queued_review"
+
+        proof = res.get("catalog_evidence")
+        message = (f"{res['set_code']} ({proof['code_source']}) · Catalog rarity: {res['rarity']}"
+                   if proof else "Scan Successful!")
+        ui.notify(message, type='positive', timeout=3000)
+        await self.on_card_confirmed(res)
+        return "auto_accepted"
 
     async def event_consumer(self):
         """Consumes events from the local queue and updates UI."""
         try:
-            # Drive the matching process
-            await scanner_service.scanner_manager.process_pending_lookups()
+            manager = scanner_service.scanner_manager
+            if manager.is_idle() and self.event_queue.empty():
+                return
+            page_id = self.capture_previews.page_id
+            await manager.process_pending_lookups(page_id)
 
-            # 1. Process Queued Events (Fast path)
+            # Coalesce the worker's progress burst. Rebuilding hidden debug
+            # panels can otherwise delay the next capture and result delivery.
+            snapshot = None
+            changed = False
             while not self.event_queue.empty():
-                try:
-                    event = self.event_queue.get_nowait()
+                event = self.event_queue.get_nowait()
+                changed = True
+                if event.snapshot:
+                    snapshot = event.snapshot
+                if event.type == "step_complete" and event.data.get("step") == "init":
+                    self.latest_capture_src = None
+                if event.type == "scan_finished" and not event.data.get("success"):
+                    ui.notify(f"Scan Failed: {event.data.get('error', 'Unknown')}", type="negative")
+                if event.type == "error":
+                    ui.notify(event.data.get("message", "Error"), type="negative")
 
-                    # Apply snapshot
-                    if event.snapshot:
-                        self.debug_report = event.snapshot.model_dump()
-
-                    # Refresh logic based on event type
-                    if event.type in ['status_update', 'scan_queued', 'scan_started', 'step_complete', 'scan_finished']:
-
-                        # Clear local capture preview once the backend has initialized the new scan (showing the real rotated image)
-                        if event.type == 'step_complete' and event.data.get('step') == 'init':
-                            self.latest_capture_src = None
-
-                        self.refresh_debug_ui()
-
-                        # Handle specific finished notifications
-                        if event.type == 'scan_finished':
-                            if not event.data.get('success'):
-                                ui.notify(f"Scan Failed: {event.data.get('error', 'Unknown')}", type='negative')
-
-                    if event.type == 'error':
-                        ui.notify(event.data.get('message', 'Error'), type='negative')
-
-                except queue.Empty:
-                    break
-
-            # 2. Watchdog / Polling fallback (Robustness)
-            # Every 10 ticks (approx 1 sec), force fetch the state
-            self.watchdog_counter += 1
-            if self.watchdog_counter >= 10:
-                self.watchdog_counter = 0
-                snapshot = scanner_service.scanner_manager.get_debug_snapshot()
-                if snapshot and snapshot != self.debug_report:
-                    self.debug_report = snapshot
-                    self.refresh_debug_ui()
-
-            # 3. Check result queue
-            res = scanner_service.scanner_manager.get_latest_result()
+            if snapshot:
+                self.debug_report = snapshot.model_dump()
+            res = manager.get_latest_result(page_id)
             if res:
-                logger.info(f"UI Received Result: {res.get('set_code')}, Ambiguous: {res.get('ambiguity_flag')}")
-
-                # Check for empty candidates (No Match)
-                if not res.get('candidates'):
-                    ui.notify("No match found", type='negative')
-
-                elif res.get('ambiguity_flag'):
-                    ui.notify("Scan Ambiguous: Please resolve.", type='warning', timeout=5000)
-                    dialog = AmbiguityDialog(res, self.on_card_confirmed)
-                    dialog.open()
-                else:
-                    ui.notify("Scan Successful!", type='positive', timeout=3000)
-                    await self.on_card_confirmed(res)
-
-                self.refresh_debug_ui() # Ensure final result is shown
-
-            if scanner_service.scanner_manager.is_idle() and self.event_queue.empty():
-                if self.consumer_timer:
-                    self.consumer_timer.cancel()
-                    if self.consumer_timer in self._timers:
-                        self._timers.remove(self.consumer_timer)
-                    self.consumer_timer = None
-
+                await self.handle_scan_result(res)
+                if res.get("from_placement") and not res.get("retry_review_id"):
+                    self._processed_captures += 1
+            if (changed or res) and self.tabs.value == "Debug Lab":
+                self.refresh_debug_ui()
         except Exception as e:
+            ui.notify("Scan processing failed. Check the review queue before retrying.", type="negative")
             logger.error(f"Error in event_consumer: {e}")
 
+    @audited("Undo last change")
     async def undo_recent_scan(self):
         last_change = changelog_manager.undo_last_change('scan_temp')
         if not last_change:
@@ -1448,9 +2687,13 @@ class ScanPage:
             if last_change.get('action') == 'REMOVE':
                 card_data = last_change.get('card_data', {})
                 self._update_entry_timestamp(card_data.get('card_id'), card_data, datetime.now().isoformat())
+            elif last_change.get('action') == 'ADD':
+                self.slot_tracker.rewind()
 
-            self.save_recent_scans()
+            await self.save_recent_scans_async()
+            await self._persist_slot_state_async()
             await self.load_data()
+            self.render_session_stats.refresh()
 
             # Construct Undo Message
             msg = "Undid last action."
@@ -1480,7 +2723,7 @@ class ScanPage:
                              if (e.condition == match_criteria.get('condition') and
                                  e.language == match_criteria.get('language') and
                                  e.first_edition == match_criteria.get('first_edition')):
-                                 e.purchase_date = timestamp
+                                 e.scanned_at = timestamp
 
     async def _ensure_global_variant_exists(self, result_dict: Dict[str, Any]):
         """Checks if the scanned variant exists in the global DB, adds it if not."""
@@ -1530,25 +2773,41 @@ class ScanPage:
 
     async def start_camera(self):
         device_id = self.camera_select.value if self.camera_select else None
+        js_device_arg = json.dumps(device_id)
         try:
-            if await ui.run_javascript(f'startCamera("{device_id}")', timeout=20.0):
-                # We don't need to start/stop the manager here anymore, it runs daemon
-                # Use dynamic import access
+            self._sync_js_hands_free_config()
+            if await ui.run_javascript(f'startCamera({js_device_arg})', timeout=20.0):
                 scanner_service.scanner_manager.start()
-                self.start_btn.visible = False
-                self.stop_btn.visible = True
+                if scanner_service.scanner_manager.is_paused():
+                    scanner_service.scanner_manager.resume()
+                self.camera_running = True
+                self.camera_error = None
+                self.hands_free_paused = False
+                self.hud_state = "Waiting"
+                self.state_machine.reset()
+                if self.start_btn:
+                    self.start_btn.visible = False
+                if self.stop_btn:
+                    self.stop_btn.visible = True
+                self.render_hands_free_hud_bar.refresh()
             else:
-                 ui.notify("Failed to start camera (JS returned false)", type='negative')
+                self.on_camera_error({'reason': 'Camera permission denied or unavailable'})
         except Exception as e:
             logger.error(f"Error starting camera: {e}")
-            ui.notify(f"Error starting camera: {e}", type='negative')
+            self.on_camera_error({'reason': str(e)})
 
     async def stop_camera(self):
+        if getattr(self, 'stop_field_preview', None):
+            await self.stop_field_preview()
         await ui.run_javascript('stopCamera()')
-        # We no longer stop the manager when camera stops. It runs in background.
-        # scanner_service.scanner_manager.stop()
-        self.start_btn.visible = True
-        self.stop_btn.visible = False
+        self.camera_running = False
+        self.hud_state = "Waiting"
+        self.state_machine.reset()
+        if self.start_btn:
+            self.start_btn.visible = True
+        if self.stop_btn:
+            self.stop_btn.visible = False
+        self.render_hands_free_hud_bar.refresh()
 
     def remove_card(self, card: CollectionCard, variant: CollectionVariant, entry: CollectionEntry):
         """Removes a single quantity of the specified card/variant/entry."""
@@ -1589,7 +2848,7 @@ class ScanPage:
         self.render_live_list.refresh()
 
     def export_scans(self):
-        temp_path = "data/scans/scans_temp.json"
+        temp_path = self.temp_scans_path
         if os.path.exists(temp_path):
             ui.download(temp_path, "scans_temp.json")
             ui.notify("Exported scans successfully.", type='positive')
@@ -1658,59 +2917,305 @@ class ScanPage:
                         })
                         count += entry.quantity
 
-            # Log Batch to Target
+            with audit.batch("Add scanned cards", source="scan"):
+                await save_collection_from_ui(target_collection, self.target_collection_file)
+
+            # Log Batch to Target, only once it is saved (#600)
             changelog_manager.log_batch_change(
                 self.target_collection_file,
                 "Batch Add from Scan",
                 batch_changes
             )
 
-            await run.io_bound(persistence.save_collection, target_collection, self.target_collection_file)
-
             ui.notify(f"Added {count} cards to {target_collection.name}", type='positive')
+            if self.pending_review_count > 0:
+                ui.notify(
+                    f"{self.pending_review_count} unresolved items remain safely in the Review Queue.",
+                    type='info',
+                )
 
             # Clear Recent Scans
             self.recent_collection = Collection(name="Recent Scans")
-            self.save_recent_scans()
+            self.state_machine.reset()
+            await self.save_recent_scans_async()
 
             await self.load_data()
+            self.render_session_stats.refresh()
             self.check_undo_add_all_availability()
 
         except Exception as e:
             logger.error(f"Error saving collection: {e}")
             ui.notify(f"Error saving collection: {e}", type='negative')
 
+    def _hybrid_options(self, queued=False):
+        enabled = getattr(self, "hybrid_scan", False)
+        return {"hybrid_scan": enabled,
+                "preview_page": getattr(getattr(self, "capture_previews", None), "page_id", None),
+                "hybrid_thorough": queued or getattr(self, "hybrid_thorough", False),
+                "hybrid_qwen": enabled and getattr(self, "hybrid_qwen", False)}
+
+    def _build_scan_options(self, hands_free: bool = False) -> Dict[str, Any]:
+        return {
+            "tracks": [self.selected_track],
+            "preprocessing": self.preprocessing_mode,
+            "art_match_yolo": self.art_match_yolo,
+            "ambiguity_threshold": self.ambiguity_threshold,
+            "save_warped_scan": self.save_warped_scan,
+            # Zero per-frame raw_hf_*.jpg disk churn during continuous hands-free bursts
+            "hands_free": hands_free,
+            "save_raw_scan": False if hands_free else self.save_raw_scan,
+            "art_match_threshold": self.art_match_threshold,
+            "rotation": self.rotation,
+            **self._hybrid_options(),
+            "camera_title_review": True,
+        }
+
+    async def _submit_camera(self, content, trigger, options, submit, *, metrics=None, prior=None,
+                             force=False, gated=True):
+        """Keep the original JPEGs and gate outcome together without awaiting media I/O."""
+        session = getattr(getattr(self, "field_recorder", None), "session", None)
+        metrics = metrics or {}
+        attempt = session.begin(options, trigger, metrics, force) if session and session.owns_capture(metrics) else None
+        request_id = decision = None
+
+        def enqueue(reason):
+            nonlocal request_id
+            request_id = submit(reason)
+            return request_id is not None
+
+        try:
+            if gated:
+                kwargs = {"force": True} if force else {}
+                decision = await asyncio.to_thread(self._gate_frame, content, trigger,
+                                                   (metrics or {}).get("absent_ms"), enqueue=enqueue, **kwargs)
+            else:
+                enqueue("manual")
+            return decision, request_id
+        finally:
+            if attempt:
+                previous = prior if session.owns_capture(metrics, previous=True) else None
+                session.finish(attempt, content, previous, decision, request_id, options)
+
+    async def handle_hands_free_frame(self, payload: Dict[str, Any]):
+        """Receives one or two settled frames from the browser hands-free loop and submits in memory."""
+        if not payload or self.hands_free_paused or not getattr(self, "hands_free_enabled", True):
+            return
+        # The browser sends a monotonic capture timestamp. Drop stale events
+        # before any await, including a replay that carries a previous removal.
+        attempt = payload.get("attempt")
+        if isinstance(attempt, (float, int)):
+            if attempt <= getattr(self, "_hf_last_attempt", -1):
+                return
+            self._hf_last_attempt = attempt
+        data_url = payload.get('image_b64')
+        if not data_url:
+            return
+        try:
+            if scanner_service.scanner_manager.is_paused():
+                scanner_service.scanner_manager.resume()
+
+            _, encoded = data_url.split(",", 1) if "," in data_url else ("", data_url)
+            content = base64.b64decode(encoded)
+            if not content:
+                return
+
+            metrics = payload.get('metrics') or {}
+            trigger = payload.get('trigger', SwapTrigger.INITIAL_PRESENT.value)
+            if trigger == "settled_after_motion" and not getattr(self, "stack_mode", False):
+                trigger = "initial_present"
+            centroid_raw = metrics.get('centroid')
+            bbox_raw = metrics.get('bbox')
+            obs = FrameObservation(
+                card_present=bool(metrics.get('card_present', True)),
+                timestamp=time.time(),
+                motion_mad=float(metrics.get('motion_mad', 0.0)),
+                centroid=(float(centroid_raw[0]), float(centroid_raw[1])) if centroid_raw and len(centroid_raw) == 2 else None,
+                bbox=(float(bbox_raw[0]), float(bbox_raw[1]), float(bbox_raw[2]), float(bbox_raw[3])) if bbox_raw and len(bbox_raw) == 4 else None,
+                dhash=parse_dhash_hex(metrics.get('dhash_hex')),
+                border_mad=float(metrics['border_mad']) if 'border_mad' in metrics else None,
+                hist_delta=float(metrics['hist_delta']) if 'hist_delta' in metrics else None,
+            )
+
+            fname = f"hf_{int(time.time())}_{uuid.uuid4().hex[:6]}.jpg"
+            previous = payload.get("previous_b64")
+            prior = None
+            if previous and previous != data_url:
+                try:
+                    prior = base64.b64decode(previous.split(",", 1)[-1], validate=True)
+                except ValueError:
+                    pass  # A malformed optional frame must not discard the primary.
+            manager = scanner_service.scanner_manager
+            submit = manager.submit_frame_burst if prior else manager.submit_frame_bytes
+            options = self._build_scan_options(hands_free=True)
+            options["wait_for_vision"] = bool(options.get("hybrid_scan"))
+            options["dim_hint"] = bool(metrics.get("boosted"))
+
+            def enqueue(reason):
+                if options["dim_hint"] and reason != "unknown_retry":
+                    reason = "dim_possible_copy" if reason in ("possible_copy", "dim_possible_copy") else "dim_review"
+                options["gate_reason"] = reason
+                # The gate holds its per-page lock until submission succeeds.
+                gate = getattr(self, "capture_gate", None)
+                if reason == "unknown_retry":
+                    options.update(placement_index=gate.accepted, retry_review_id=gate.retry_target,
+                                   hybrid_thorough=True)
+                elif gate is not None:
+                    options["placement_index"] = gate.accepted + 1
+                return submit(
+                    [prior, content] if prior else content,
+                    options,
+                    label=f"Hands-Free ({trigger})",
+                    filename=fname,
+                )
+
+            started = time.perf_counter()
+            decision, _ = await self._submit_camera(content, trigger, options, enqueue, metrics=metrics, prior=prior)
+            timing = {k: metrics[k] for k in ("hidden", "gap_ms", "max_gap_ms", "attempt_gap_ms",
+                      "stable_ticks", "mean_edge", "motion_mad", "raw_motion") if isinstance(metrics.get(k), (int, float))}
+            logger.info("Hands-free gate and enqueue %.1f ms, sampling=%s", (time.perf_counter() - started) * 1000, timing)
+            if decision is None:
+                # A submission exception may occur after appending the request.
+                # Never attempt a second enqueue when the first outcome is unknown.
+                if "gate_reason" in options:
+                    raise RuntimeError("Unable to confirm scan submission")
+                ui.run_javascript("updateHudDom('Capture unavailable', 'state-locked', 'Check camera or try a manual capture', false)")
+                return
+            else:
+                rejected = None if decision.accepted else decision.reason
+                if hasattr(decision, "sharpness"):
+                    logger.info("Hands-free gate accepted=%s reason=%s sharpness=%s native=%s light=%s "
+                                "detail=%s queued=%s skipped=%s", decision.accepted,
+                                options["gate_reason"] if decision.accepted else decision.reason,
+                                decision.sharpness, decision.native_sharpness, decision.luminance,
+                                decision.detail, self.capture_gate.accepted, self.capture_gate.rejected)
+            if rejected in ("blurry", "queue_full", "cooldown"):
+                message = {"blurry": "Out of focus", "queue_full": "Queue full", "cooldown": "Waiting"}[rejected]
+                attempt = payload.get("attempt")
+                if not isinstance(attempt, (float, int)):
+                    attempt = None
+                ui.run_javascript(f"retryHandsFreeCapture({json.dumps(attempt)}, {json.dumps(message)})")
+                return
+            if rejected:
+                ui.run_javascript("updateHudDom('Locked — Swap Card', 'state-locked', 'Same card · Swap card or press [F] for +1 Force Copy', false)")
+                return
+            if options.get("retry_review_id"):
+                ui.run_javascript("updateHudDom('Reading again', 'state-locked', 'Second look · Swap card', false)")
+                return
+            self.state_machine.record_external_capture(obs, trigger=trigger)
+            self.hud_state = "Locked — Swap Card"
+            message = {"possible_copy": "Possible copy queued for review",
+                       "dim_possible_copy": "Dim possible copy queued for review",
+                       "dim_review": "Dim capture queued for review"}.get(
+                           options["gate_reason"], "Queued · Swap card or press F for another copy")
+            ui.run_javascript(f"triggerCapturePulse(); playScanChime('ok'); updateHudDom('Queued', 'state-locked', {json.dumps(message)}, false)")
+        except Exception as e:
+            logger.error(f"Hands-free frame ingestion failed: {e}")
+            ui.notify("Unable to confirm capture. Check the queue before retrying.", type="warning")
+
+    def _gate_frame(self, content: bytes, trigger: str, absent_ms: Any, force: bool = False, enqueue=None):
+        """Capture-gate decision for a hands-free JPEG; None if the gate cannot run."""
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:  # scanner extras not installed: the scan itself reports that
+            return None
+        frame = cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            return None
+        try:
+            absent = float(absent_ms) if absent_ms is not None else None
+        except (TypeError, ValueError):
+            absent = None
+        try:
+            return self.capture_gate.decide(frame, trigger=trigger, absent_ms=absent, force=force, enqueue=enqueue)
+        except Exception as e:
+            logger.warning(f"Capture gate failed: {e}")
+            return None
+
+    async def force_copy_scan(self):
+        """Manual `+1 Force Copy [F]` override for stacked identical copies."""
+        try:
+            if scanner_service.scanner_manager.is_paused():
+                scanner_service.scanner_manager.resume()
+
+            data_url = await ui.run_javascript(
+                f'captureSingleFrame(true, {self.scan_overlay_duration}, {self.rotation}, 1920, 1080, 0.94, true)'
+            )
+            metrics = data_url.get("metrics") if isinstance(data_url, dict) else None
+            if metrics:
+                data_url = data_url["image_b64"]
+            if not data_url:
+                ui.notify("Camera not active or ready", type='warning')
+                return
+
+            _, encoded = data_url.split(",", 1)
+            content = base64.b64decode(encoded)
+            options = self._build_scan_options(hands_free=True)
+            def enqueue(reason):
+                options["gate_reason"] = reason
+                return scanner_service.scanner_manager.submit_frame_bytes(
+                    content, options, label="Force Copy", filename=f"force_{uuid.uuid4().hex[:8]}.jpg",
+                )
+
+            decision, _ = await self._submit_camera(content, "force_copy", options, enqueue, force=True, metrics=metrics)
+            if decision is None:
+                ui.notify("Unable to confirm capture", type='warning')
+                return
+            if not decision.accepted:
+                ui.notify("Queue full · Copy not queued", type='warning')
+                return
+            ui.run_javascript('consumeManualPlacement()')
+            self.state_machine.force_copy()
+            ui.run_javascript('triggerCapturePulse(); playScanChime("ok");')
+            ui.notify("+1 Force Copy queued", type='positive', timeout=2000)
+        except Exception as e:
+            ui.notify(f"Force Copy failed: {e}", type='negative')
+
     async def trigger_live_scan(self):
-        """Triggers a scan from the Live Tab using current settings."""
+        """Triggers a scan from the Live Tab using current settings (in-memory transport)."""
         try:
             # Ensure scanner is running (unpause if needed)
             if scanner_service.scanner_manager.is_paused():
                 scanner_service.scanner_manager.resume()
 
-            data_url = await ui.run_javascript(f'captureSingleFrame(true, {self.scan_overlay_duration}, {self.rotation})')
+            data_url = await ui.run_javascript(
+                f'captureSingleFrame(true, {self.scan_overlay_duration}, {self.rotation}, 1920, 1080, 0.94, true)'
+            )
+            metrics = data_url.get("metrics") if isinstance(data_url, dict) else None
+            if metrics:
+                data_url = data_url["image_b64"]
             if not data_url:
                 ui.notify("Camera not active or ready", type='warning')
                 return
 
-            header, encoded = data_url.split(",", 1)
+            _, encoded = data_url.split(",", 1)
             content = base64.b64decode(encoded)
 
-            options = {
-                "tracks": [self.selected_track], # Use the single selected track
-                "preprocessing": self.preprocessing_mode,
-                "art_match_yolo": self.art_match_yolo,
-                "ambiguity_threshold": self.ambiguity_threshold,
-                "save_warped_scan": self.save_warped_scan,
-                "save_raw_scan": self.save_raw_scan,
-                "art_match_threshold": self.art_match_threshold,
-                "rotation": self.rotation
-            }
             fname = f"scan_{int(time.time())}_{uuid.uuid4().hex[:6]}.jpg"
-            # Use dynamic import access
-            scanner_service.scanner_manager.submit_scan(content, options, label="Live Scan", filename=fname)
-            if not self.consumer_timer:
-                self.consumer_timer = ui.timer(0.1, self.event_consumer)
-                self._timers.append(self.consumer_timer)
+            options = self._build_scan_options(hands_free=self.hands_free_enabled)
+
+            def enqueue(reason):
+                options["gate_reason"] = reason
+                if reason == "unknown_retry":
+                    options.update(placement_index=self.capture_gate.accepted,
+                                   retry_review_id=self.capture_gate.retry_target, hybrid_thorough=True)
+                elif self.hands_free_enabled:
+                    options["placement_index"] = self.capture_gate.accepted + 1
+                return scanner_service.scanner_manager.submit_frame_bytes(
+                    content, options, label="Live Scan", filename=fname,
+                )
+
+            decision, request_id = await self._submit_camera(content, "manual", options, enqueue,
+                                                              gated=self.hands_free_enabled, metrics=metrics)
+            if self.hands_free_enabled:
+                if decision is None or not decision.accepted:
+                    reason = decision.reason if decision else "capture unavailable"
+                    ui.notify(f"Not queued ({reason}) · Press F for another copy", type="warning")
+                    return
+                ui.run_javascript('consumeManualPlacement()')
+            elif request_id is None:
+                ui.notify("Queue full · Scan not queued", type="warning")
+                return
             ui.notify("Captured to Queue", type='positive')
         except Exception as e:
             ui.notify(f"Capture failed: {e}", type='negative')
@@ -1731,6 +3236,9 @@ class ScanPage:
                 raise ValueError("No file content found in event")
 
             content = await file_obj.read()
+            self.lab_upload = (content, getattr(e, 'name', None) or getattr(file_obj, 'name', None) or "upload.jpg")
+            self.lab_result = None
+            self.render_lab_methods.refresh()
 
             # Extract filename safely
             filename = getattr(e, 'name', None)
@@ -1740,6 +3248,7 @@ class ScanPage:
                 filename = "upload.jpg"
 
             options = {
+                **self._hybrid_options(queued=True),
                 "tracks": [self.selected_track],
                 "preprocessing": self.preprocessing_mode,
                 "art_match_yolo": self.art_match_yolo,
@@ -1750,9 +3259,6 @@ class ScanPage:
             }
             # Use dynamic import access
             scanner_service.scanner_manager.submit_scan(content, options, label="Image Upload", filename=filename)
-            if not self.consumer_timer:
-                self.consumer_timer = ui.timer(0.1, self.event_consumer)
-                self._timers.append(self.consumer_timer)
             ui.notify(f"Queued: {filename}", type='positive')
         except Exception as err:
             ui.notify(f"Upload failed: {err}", type='negative')
@@ -1801,6 +3307,7 @@ class ScanPage:
             self.refresh_debug_ui()
 
             options = {
+                **self._hybrid_options(queued=True),
                 "tracks": [self.selected_track],
                 "preprocessing": self.preprocessing_mode,
                 "art_match_yolo": self.art_match_yolo,
@@ -1812,9 +3319,6 @@ class ScanPage:
             fname = f"capture_{int(time.time())}_{uuid.uuid4().hex[:6]}.jpg"
             # Use dynamic import access
             scanner_service.scanner_manager.submit_scan(content, options, label="Camera Capture", filename=fname)
-            if not self.consumer_timer:
-                self.consumer_timer = ui.timer(0.1, self.event_consumer)
-                self._timers.append(self.consumer_timer)
             ui.notify("Capture queued", type='positive')
 
         except Exception as err:
@@ -2003,16 +3507,17 @@ class ScanPage:
                  ui.label("Queue is empty.").classes('p-4 text-gray-500 italic')
              else:
                  with ui.column().classes('w-full gap-1 p-2'):
-                     for i, item in enumerate(queue_items):
+                     for item in queue_items:
                          with ui.row().classes('w-full items-center justify-between bg-gray-800 p-2 rounded border border-gray-700'):
                              with ui.column().classes('gap-0'):
                                  ui.label(item.get('filename') or item.get('type')).classes('text-sm font-bold')
                                  ui.label(time.strftime("%H:%M:%S", time.localtime(item['timestamp']))).classes('text-xs text-gray-400')
                              ui.button(icon='delete', color='negative',
-                                       on_click=lambda idx=i: self.delete_queue_item(idx)).props('flat size=sm')
+                                       on_click=lambda rid=item["id"]: self.delete_queue_item(rid)).props('flat size=sm')
 
-    def delete_queue_item(self, index):
-        scanner_service.scanner_manager.remove_scan_request(index)
+    def delete_queue_item(self, request_id):
+        if not scanner_service.scanner_manager.remove_scan_request(request_id):
+            ui.notify("Scan already started or removed.", type="warning")
         self.render_scan_queue.refresh()
 
     @ui.refreshable
@@ -2078,6 +3583,24 @@ class ScanPage:
                     ui.radio(['classic', 'classic_white_bg', 'yolo', 'yolo26'], value=self.preprocessing_mode,
                             on_change=lambda e: (setattr(self, 'preprocessing_mode', e.value), self.save_settings())).props('inline')
 
+                def configure_hybrid(key, value):
+                    setattr(self, key, value)
+                    if self.hybrid_scan:
+                        vision.warm()
+                    self.save_settings()
+
+                ui.switch("Hybrid recognition", value=self.hybrid_scan,
+                          on_change=lambda e: configure_hybrid("hybrid_scan", e.value))
+                ui.switch("Thorough live scans · also run conventional OCR and artwork checks",
+                          value=self.hybrid_thorough,
+                          on_change=lambda e: configure_hybrid("hybrid_thorough", e.value))
+                ui.switch("Send unresolved frames to local Qwen for this page",
+                          value=self.hybrid_qwen,
+                          on_change=lambda e: setattr(self, "hybrid_qwen", e.value))
+                ui.label("Hybrid uses Apple Vision on macOS and falls back to the selected OCR engine. "
+                         "Uploads always use thorough mode. Optional Qwen receives camera images and "
+                         "catalog suggestions at 127.0.0.1:18093.").classes("text-sm text-gray-300")
+
                 # Rotation
                 ui.label("Camera Rotation:").classes('font-bold text-gray-300 text-sm')
                 with ui.row():
@@ -2122,7 +3645,7 @@ class ScanPage:
 
                 # Camera Preview
                 ui.label("Camera Preview").classes('font-bold text-lg mt-4')
-                with ui.element('div').classes('w-full aspect-video bg-black rounded relative overflow-hidden'):
+                with ui.element('div').classes('w-full aspect-video bg-black rounded relative overflow-hidden').style('container-type: size'):
                     ui.html('<video id="debug-video" autoplay playsinline muted style="width: 100%; height: 100%; object-fit: contain;"></video>', sanitize=False)
 
                 # Controls
@@ -2144,12 +3667,233 @@ class ScanPage:
             with ui.card().classes('w-full p-4 flex flex-col gap-4 shadow-lg bg-gray-900 border border-gray-700'):
                 self.render_debug_pipeline_results()
 
+        # --- CARD 4: METHODS, GATING, BENCHMARK, LABELLING (#626) ---
+        with ui.card().classes('w-full p-4 flex flex-col gap-4 shadow-lg bg-gray-900 border border-gray-700 mt-6'):
+            ui.label("4. Methods, capture gate & benchmark").classes('text-2xl font-bold text-secondary')
+            self.render_lab_methods()
+            ui.separator().classes('bg-gray-600')
+            self.render_lab_settings()
+            ui.separator().classes('bg-gray-600')
+            self.render_lab_gate()
+            ui.separator().classes('bg-gray-600')
+            self.render_lab_benchmark()
+            self._timers.append(ui.timer(1.0, lambda: self.render_lab_gate.refresh() if self.tabs.value == 'Debug Lab' else None))
+
         ui.run_javascript('initDebugStream()')
         ui.run_javascript(f'setRotation({self.rotation})')
+
+    # ------------------------------------------------------------------ Debug Lab, card 4 (#626)
+    async def lab_analyze(self):
+        upload = getattr(self, 'lab_upload', None)
+        if not upload:
+            ui.notify("Upload an image first", type='warning')
+            return
+        from src.services.scanner import lab
+        self.lab_busy = True
+        self.render_lab_methods.refresh()
+        try:
+            self.lab_result = await asyncio.to_thread(lab.analyze, upload[0], self.lab_rotation)
+        except Exception as err:
+            self.lab_result = None
+            ui.notify(f"Analysis failed: {err}", type='negative')
+        self.lab_busy = False
+        self.render_lab_methods.refresh()
+        self.render_lab_settings.refresh()
+
+    async def lab_save_label(self, value):
+        upload = getattr(self, 'lab_upload', None)
+        if not upload or not value:
+            ui.notify("Upload an image and pick the correct card", type='warning')
+            return
+        from src.services.scanner import lab
+        try:
+            card_id = int(str(value).strip())
+        except ValueError:
+            card = ygo_service.lookup_by_normalized_name(str(value))
+            card_id = card.id if card is not None else None
+        if card_id is None or ygo_service.lookup_card_by_id_or_image(card_id) is None:
+            ui.notify("Unknown card (use the card id or exact name)", type='warning')
+            return
+        content = upload[0]
+        if self.lab_rotation in (90, 180, 270):
+            from src.services import scan_api
+            import cv2
+            ok, buf = cv2.imencode('.jpg', scan_api._rotate(scan_api._decode(content), self.lab_rotation))
+            content = buf.tobytes() if ok else content
+        path = await asyncio.to_thread(lab.save_label, content, card_id)
+        ui.notify(f"Labelled as {card_id}: {os.path.basename(path)}", type='positive')
+
+    async def lab_run_benchmark(self):
+        from src.services.scanner import lab
+        self.lab_bench = {"running": True, "done": 0, "total": 0}
+        self.render_lab_benchmark.refresh()
+
+        def progress(done, total):
+            self.lab_bench.update(done=done, total=total)
+        try:
+            summary = await asyncio.to_thread(lab.run_benchmark, self.lab_rotation, progress)
+            self.lab_bench = {"running": False, **summary}
+        except Exception as err:
+            self.lab_bench = {"running": False, "error": str(err)}
+        self.render_lab_benchmark.refresh()
+
+    @ui.refreshable
+    def render_lab_methods(self):
+        if not hasattr(self, 'lab_rotation'):
+            self.lab_rotation = self.rotation
+        with ui.row().classes('items-center gap-4 w-full'):
+            name = (getattr(self, 'lab_upload', None) or (None, 'no upload yet'))[1]
+            ui.label(f"Image: {name}").classes('text-gray-300')
+            ui.toggle({0: '0°', 180: '180°'}, value=self.lab_rotation if self.lab_rotation in (0, 180) else 0,
+                      on_change=lambda e: setattr(self, 'lab_rotation', e.value)).props('dense toggle-color=accent')
+            ui.button("Compare methods", icon='compare', on_click=self.lab_analyze).props('color=secondary')
+            label_in = ui.input("Correct card (id or exact name)").props('dense dark').classes('w-64')
+            ui.button("Save as labelled frame", icon='label',
+                      on_click=lambda: self.lab_save_label(label_in.value)).props('flat color=accent')
+        art = scanner_service.scanner_manager.art_index_status()
+        catalog = len(getattr(ygo_service, '_cards_cache', {}).get('en') or []) if isinstance(
+            getattr(ygo_service, '_cards_cache', None), dict) else 0
+        with ui.row().classes('items-center gap-2'):
+            ui.label(f"Art references: {art['items']} images indexed"
+                     + (f" for a catalog of {catalog} cards" if catalog else "")
+                     + (" (building…)" if art['building'] else "")).classes('text-sm text-gray-300')
+            if catalog and art['items'] < catalog:
+                ui.label("Cards without a local image can only be found by OCR; Settings > Card images > "
+                         "Download missing images adds them to the index.").classes('text-xs text-amber-400')
+        if getattr(self, 'lab_busy', False):
+            ui.spinner(size='lg')
+            return
+        res = getattr(self, 'lab_result', None)
+        if not res:
+            ui.label("Upload an image in card 1, then Compare methods.").classes('text-gray-500 italic')
+            return
+        steps = res["steps"]
+        with ui.row().classes('w-full gap-3 items-start flex-wrap'):
+            for key, title in (("quad", "Card quad" if steps.get("quad_found") else "No card quad"),
+                               ("warped", "Warped"), ("warped_180", "Warped 180°"), ("art", "Art crop"),
+                               ("set_roi", "Set-code region"), ("name_roi", "Name region")):
+                if steps.get(key):
+                    with ui.column().classes('gap-1'):
+                        ui.label(title).classes('text-xs text-gray-400')
+                        width = 'w-80' if key in ("quad", "set_roi", "name_roi") else 'w-44'
+                        ui.image(steps[key]).classes(f'{width} border rounded').props('fit=contain')
+        o = steps.get("ocr") or {}
+        ui.label(f"OCR: set code {o.get('set_code') or '-'} · name {o.get('name') or '-'} · "
+                 f"passcode {o.get('passcode') or '-'}").classes('text-sm text-gray-300')
+        fixes = steps.get("corrections") or []
+        if fixes:
+            labels = {"exact": "in catalog", "corrected": "corrected (only real look-alike)",
+                      "ambiguous": "ambiguous: review", "unknown": "not in catalog",
+                      "numeric_zero": "O/0 numeric review"}
+            ui.label("OCR confusion check (5/S, 1/I/L, 0/O/D/Q, 8/B, 2/Z, 6/G, 7/T, E/F)").classes('text-sm font-bold text-gray-300')
+            ui.table(columns=[{"name": k, "label": k, "field": k, "align": "left"}
+                              for k in ("kind", "read", "result", "used", "real options")],
+                     rows=[{"kind": f["kind"], "read": f["read"], "result": labels.get(f["status"], f["status"]),
+                            "used": f["value"] or "-", "real options": ", ".join(f["options"]) or "-"}
+                           for f in fixes], row_key="read").classes('w-full').props('dense dark')
+        rows = []
+        for m in res["methods"]:
+            top = m["top"]
+            rows.append({
+                "method": m["method"],
+                "top": " | ".join(f"{t['name']} ({t['card_id']})" + (f" {t['score']}" if t.get('score') is not None else "")
+                                  for t in top) or "-",
+                "confident": {True: "yes", False: "not sure", None: "-"}[m["confident"]],
+                "ms": m.get("ms") or "",
+                "detail": m.get("detail", ""),
+            })
+        ui.table(columns=[{"name": k, "label": k.title(), "field": k, "align": "left"}
+                          for k in ("method", "top", "confident", "ms", "detail")],
+                 rows=rows, row_key="method").classes('w-full').props('dense dark wrap-cells')
+        d = res["decision"]
+        ui.label(f"Decision: {d.get('name') or '-'} ({d.get('card_id') or '-'}) {d.get('set_code') or ''} · "
+                 f"{'card confirmed' if d.get('card_confident') else 'not sure'} · "
+                 f"{'auto-accept' if d.get('auto_accept') else 'review: ' + str(d.get('review_reason'))} · "
+                 f"{res['total_ms']:.0f} ms").classes('font-bold')
+
+    @ui.refreshable
+    def render_lab_settings(self):
+        """Art-verification and capture-gate thresholds; they apply until the app restarts."""
+        ui.label("Thresholds (apply to all scans until restart)").classes('font-bold text-gray-300')
+        verifier = scanner_service.scanner_manager.art_verifier() if scanner_service.scanner_manager.loaded_scanner else None
+        gate = self.capture_gate.config
+        with ui.row().classes('w-full gap-6 flex-wrap'):
+            if verifier is not None:
+                for attr, label, lo, hi, step in (("min_score", "Verify min score", 0.5, 0.95, 0.01),
+                                                  ("min_margin", "Verify min margin", 0.0, 0.2, 0.005)):
+                    with ui.column().classes('w-48 gap-0'):
+                        ui.label(label).classes('text-xs text-gray-400')
+                        ui.slider(min=lo, max=hi, step=step, value=getattr(verifier, attr),
+                                  on_change=lambda e, a=attr: setattr(verifier, a, float(e.value))).props('label')
+            else:
+                ui.label("Verification thresholds appear once the scanner models are loaded.").classes('text-xs text-gray-500')
+            for attr, label, lo, hi, step in (("min_sharpness", "Gate min sharpness", 0, 400, 5),
+                                              ("dup_bits", "Duplicate pHash bits", 0, 24, 1),
+                                              ("dup_ncc", "Duplicate NCC", 0.8, 1.0, 0.005),
+                                              ("cooldown_s", "Cooldown s", 0, 10, 0.5),
+                                              ("leave_ms", "Card gone ms", 0, 5000, 100)):
+                with ui.column().classes('w-48 gap-0'):
+                    ui.label(label).classes('text-xs text-gray-400')
+                    ui.slider(min=lo, max=hi, step=step, value=getattr(gate, attr),
+                              on_change=lambda e, a=attr: setattr(gate, a, type(getattr(gate, a))(e.value))).props('label')
+
+    @ui.refreshable
+    def render_lab_gate(self):
+        gate = self.capture_gate
+        ui.label(f"Capture gate: {gate.accepted} captured, {gate.rejected} rejected "
+                 f"(hands-free frames this session)").classes('font-bold text-gray-300')
+        traces = scanner_service.scanner_manager.recent_decisions()
+        if traces:
+            ui.label("Last worker decisions · memory only").classes("text-gray-300")
+            ui.table(columns=[{"name": k, "label": k, "field": k} for k in traces[0]],
+                     rows=traces, row_key="request").classes("w-full").props("dense dark")
+        hist = list(gate.history)[-12:][::-1]
+        if not hist:
+            ui.label("No hands-free frames yet.").classes('text-gray-500 italic text-sm')
+            return
+        rows = [{"at": time.strftime('%H:%M:%S', time.localtime(d.at)), "result": "captured" if d.accepted else "skipped",
+                 "reason": d.reason, "trigger": d.trigger, "sharpness": d.sharpness, "native": d.native_sharpness,
+                 "light": d.luminance, "detail": d.detail, "phash_bits": d.distance,
+                 "ncc": d.ncc, "absent_ms": d.absent_ms, "since_last_s": d.since_last_s} for d in hist]
+        ui.table(columns=[{"name": k, "label": k, "field": k, "align": "left"} for k in rows[0]],
+                 rows=rows, row_key="at").classes('w-full').props('dense dark')
+
+    @ui.refreshable
+    def render_lab_benchmark(self):
+        from src.services.scanner import lab
+        n = len(lab.labelled_frames())
+        state = getattr(self, 'lab_bench', None) or {}
+        with ui.row().classes('items-center gap-4'):
+            ui.label(f"Benchmark: {n} labelled frames in data/scans/raw_images").classes('font-bold text-gray-300')
+            ui.button("Run benchmark", icon='speed', on_click=self.lab_run_benchmark).props(
+                'color=secondary' + (' disable' if state.get('running') or not n else ''))
+        if state.get('running'):
+            ui.label(f"Running… {state.get('done', 0)}/{state.get('total') or n}").classes('text-sm')
+            ui.timer(1.0, self.render_lab_benchmark.refresh, once=True)
+        elif state.get('error'):
+            ui.label(f"Benchmark failed: {state['error']}").classes('text-negative')
+        elif 'top1' in state:
+            prec = state['confident_precision']
+            ui.label(f"Settings: {state['frames']} frames at {state['resolution']}, rotation {state['rotation']}°, "
+                     f"{state['references']} reference images indexed (same as `bench --live`)").classes('text-xs text-gray-400')
+            ui.label(f"top-1 {state['top1']:.0%} · top-5 {state['top5']:.0%} · confident {state['confident']}/"
+                     f"{state['frames']} ({'-' if prec is None else f'{prec:.0%}'} correct) · median "
+                     f"{state['median_ms']:.0f} ms · failures exported to {state['export']}").classes('text-sm')
+            rows = [{"file": f["file"], "label": f"{_lab_name(f['label'])} ({f['label']})",
+                     "got": ", ".join(str(t) for t in f["top"][:3]) or "-",
+                     "reason": f.get("review_reason") or f.get("error") or ""} for f in state.get("failures", [])]
+            if rows:
+                ui.table(columns=[{"name": k, "label": k, "field": k, "align": "left"} for k in rows[0]],
+                         rows=rows, row_key="file").classes('w-full').props('dense dark')
 
     def toggle_track(self, track, enabled):
         # Deprecated logic in favor of single selection radio
         pass
+
+def _lab_name(card_id) -> str:
+    card = ygo_service.lookup_card_by_id_or_image(int(card_id)) if card_id is not None else None
+    return card.name if card is not None else "?"
+
 
 def scan_page():
     page = ScanPage()
@@ -2157,17 +3901,16 @@ def scan_page():
     # Initialize event queue for this page instance
     page.event_queue = queue.Queue()
     page._timers = []
-    page.consumer_timer = None
 
     def cleanup():
         # Unregister listener
         scanner_service.scanner_manager.unregister_listener(page.on_scanner_event)
         page.is_active = False
+        page.capture_previews.close()
         for t in page._timers:
             t.cancel()
-        page.consumer_timer = None
 
-    ui.context.client.on_disconnect(cleanup)
+    ui.context.client.on_delete(cleanup)
 
     # Register listener
     scanner_service.scanner_manager.register_listener(page.on_scanner_event)
@@ -2177,11 +3920,9 @@ def scan_page():
     scanner_service.scanner_manager.start()
     page.is_active = True
 
-    # A newly opened page must consume events from scans that were already
-    # submitted by another page before this connection was established.
-    if not scanner_service.scanner_manager.is_idle():
-        page.consumer_timer = ui.timer(0.1, page.event_consumer)
-        page._timers.append(page.consumer_timer)
+    # One page-owned timer survives idle gaps and concurrent submissions.
+    # An idle tick only checks the queues. Page deletion cancels it after the reconnect window.
+    page._timers.append(ui.timer(0.1, page.event_consumer))
 
     if not SCANNER_AVAILABLE:
         ui.label("Scanner dependencies not found.").classes('text-red-500 text-xl font-bold')
@@ -2190,21 +3931,34 @@ def scan_page():
     ui.add_head_html(JS_CAMERA_CODE)
     ui.add_head_html(JS_IDLE_REDIRECT_CODE)
 
+    # Bind browser hands-free capture & camera-error events
+    ui.on('hands_free_frame', lambda e: page.handle_hands_free_frame(e.args))
+    ui.on('hands_free_camera_error', lambda e: page.on_camera_error(e.args))
+
     def handle_tab_change(e):
         if e.value == 'Live Scan':
             ui.run_javascript('reattachScannerVideo()')
+        elif e.value == page.review_tab_name:
+            if page.review_panel is not None:
+                page.review_panel.refresh()
         elif e.value == 'Debug Lab':
+            page.debug_report = scanner_service.scanner_manager.get_debug_snapshot()
+            page.refresh_debug_ui()
             ui.run_javascript('initDebugStream()')
 
         # Re-apply rotation on tab change to ensure video element has correct style
         ui.run_javascript(f'setRotation({page.rotation})')
 
-    with ui.row().classes('w-full items-end justify-between q-mb-sm'):
-        page_header('Scan Cards', 'Local AI webcam scanner · zero cloud uploads.')
+    with ui.row().classes('w-full items-end justify-between q-mb-sm gap-2'):
+        page_header('Scan Cards', 'Hands-free local webcam scanner · <150ms capture pulse · zero cloud uploads.')
+        # Single responsive Review Queue CTA hook (desktop vs mobile — never duplicated at 390px)
+        page.render_review_cta()
 
     with ui.tabs(on_change=handle_tab_change).classes('w-full') as tabs:
         live_tab = ui.tab('Live Scan')
+        review_tab = ui.tab(page.review_tab_name)
         debug_tab = ui.tab('Debug Lab')
+    page.tabs = tabs
 
     with ui.tab_panels(tabs, value=live_tab).classes('w-full h-full'):
 
@@ -2213,43 +3967,117 @@ def scan_page():
             # Top Header Bar
             page.render_header()
 
-            # Main Content Area (50/50 Split)
-            with ui.row().classes('w-full h-[calc(100vh-140px)] gap-0 flex-nowrap'):
+            # Main Content Area (Responsive Split)
+            with ui.row().classes('w-full min-h-[calc(100vh-140px)] gap-0 flex-wrap lg:flex-nowrap'):
 
-                # LEFT PANEL: Camera & Status
-                with ui.column().classes('w-1/2 h-full p-2 gap-2 bg-black'):
+                # LEFT PANEL: Camera & Hands-Free HUD
+                with ui.column().classes('w-full lg:w-1/2 h-full p-2 gap-2 bg-black'):
 
-                    # Camera Controls & Status
+                    # Camera Controls
                     with ui.card().classes('w-full p-2 bg-gray-900 border border-gray-700'):
                         with ui.row().classes('w-full items-center gap-2'):
                              page.camera_select = ui.select(options={}, label='Camera').classes('flex-grow').props('dense options-dense')
-                             page.start_btn = ui.button('Start', on_click=page.start_camera).props('icon=videocam dense').classes('w-auto px-4')
-                             page.stop_btn = ui.button('Stop', on_click=page.stop_camera).props('icon=videocam_off color=negative dense').classes('w-auto px-4')
+                             page.start_btn = ui.button('Start', on_click=page.start_camera).props('icon=videocam dense').classes('w-auto px-4 scan-hud-btn')
+                             page.stop_btn = ui.button('Stop', on_click=page.stop_camera).props('icon=videocam_off color=negative dense').classes('w-auto px-4 scan-hud-btn')
                              page.stop_btn.visible = False
 
-                    # Status Bar
-                    page.render_status_controls()
+                    # Hands-Free HUD Bar (State badge, Chime, Pause [Space], +1 Force Copy [F], Undo [Z])
+                    page.render_hands_free_hud_bar()
 
-                    # Camera Feed
-                    # Changed from flex-grow to aspect-video to match standard webcam 16:9 ratio and prevent vertical stretching
-                    with ui.card().classes('w-full aspect-video p-0 overflow-hidden relative bg-black border border-gray-700'):
+                    from src.ui.components.field_preview import mount_field_preview
+                    page.stop_field_preview = mount_field_preview(lambda: page.rotation)
+                    from src.ui.components.field_recording import FieldRecorder
+                    page.field_recorder = FieldRecorder(lambda: page.rotation)
+                    if page.hybrid_scan:
+                        vision.warm()
+                    hybrid_label = ui.label().classes("text-sm text-purple-200")
+                    art_label = ui.label().classes("text-sm text-amber-200")
+                    ui.html('<div id="hf-timing-warning" role="status" class="text-amber-300"></div>', sanitize=False)
+                    gate_label = ui.label().classes("text-sm text-gray-300")
+                    backlog_label = ui.label().classes("text-sm text-amber-300")
+
+                    def update_art_status():
+                        gate = page.capture_gate
+                        pending = max(0, gate.accepted - page._processed_captures)
+                        label = (f"{gate.accepted} captured · {page._processed_captures} processed · "
+                                 f"{pending} in progress or waiting · {gate.rejected} skipped attempts · "
+                                 f"{page.pending_review_count} pending review")
+                        depth, capacity = scanner_service.scanner_manager.capture_capacity()
+                        if capacity and depth >= .75 * capacity:
+                            backlog_label.set_text(f"Pause now. Camera queue {depth}/{capacity}. "
+                                                   "New scans may be skipped when full.")
+                        else:
+                            backlog_label.set_text("Recognition backlog. Pause swapping and keep this tab open."
+                                                   if pending >= 5 else "")
+                        if gate.history:
+                            last = gate.history[-1]
+                            label += f" · {last.reason} · sharpness {last.sharpness} (native {last.native_sharpness})"
+                        gate_label.set_text(label)
+                        mode = "Thorough" if page.hybrid_thorough else "Live"
+                        if page.hybrid_scan and vision.holding_placements:
+                            reader = f"Accurate Vision warming (1–3 min) · hands-free queued {depth}/{capacity}"
+                        else:
+                            reader = vision.detail
+                        model = f" · Local Qwen {qwen.status}" if page.hybrid_qwen else ""
+                        hybrid_label.set_text(f"{mode} hybrid · {reader}{model}" if page.hybrid_scan else "Conventional recognition")
+                        state = scanner_service.scanner_manager.art_index_status()
+                        progress = state["progress"]
+                        if state["building"]:
+                            text = (f"Building art index · {state['items']:,} images available · "
+                                    f"{progress['done']:,} of {progress['total']:,} updates processed")
+                        elif state.get("partial"):
+                            text = f"Partial art index · {state['items']:,} of {state['files']:,} images available"
+                        elif state["ready"]:
+                            text = f"Art index ready · {state['items']:,} images"
+                        else:
+                            text = "Art index unavailable"
+                        art_label.set_text(text if page.art_match_yolo else "Art matching off")
+
+                    update_art_status()
+                    page._timers.append(ui.timer(2, update_art_status))
+
+                    # Camera Feed + Reticle + Live Ack Toast
+                    with ui.card().classes('w-full aspect-video p-0 overflow-hidden relative bg-black border border-gray-700 scan-hud-viewport').style('container-type: size'):
                         ui.html('<video id="scanner-video" autoplay playsinline muted style="width: 100%; height: 100%; object-fit: contain;"></video>', sanitize=False)
                         ui.html('<canvas id="overlay-canvas" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none;"></canvas>', sanitize=False)
+                        ui.html('<div id="scan-reticle" class="scan-reticle" aria-hidden="true"></div>', sanitize=False)
                         # Overlay Image for "Freeze Frame" effect
                         ui.html('<img id="scan-overlay" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: contain; display: none; pointer-events: none; transition: opacity 0.2s ease-out;">', sanitize=False)
+                        ui.html(
+                            f'<div id="hud-ack-toast" class="scan-ack-toast" role="status" aria-live="polite">{page.last_ack_message}</div>',
+                            sanitize=False,
+                        )
 
-                    # Capture Button
-                    ui.button('Capture & Scan', on_click=page.trigger_live_scan).props('icon=camera color=secondary size=lg id=btn-live-scan').classes('w-full font-bold')
+                    # Manual Capture Fallback & Worker Status
+                    with ui.row().classes('w-full items-center gap-2'):
+                        ui.button('Capture & Scan', on_click=page.trigger_live_scan).props('icon=camera color=secondary size=md id=btn-live-scan').classes('flex-grow font-bold scan-hud-btn')
+                    page.render_status_controls()
 
-                # RIGHT PANEL: Recent Scans Gallery
-                with ui.column().classes('w-1/2 h-full bg-dark border-l border-gray-800 flex flex-col overflow-hidden'):
+                # RIGHT PANEL: Live Session Stats & Recent Scans Gallery
+                # #625: the row only has a min-height, so "h-full" resolves to nothing. The panel
+                # stretches to the row instead, and the list box gets a floor and an absolutely
+                # filled scroll area (a q-scroll-area has no height of its own: "h-full" made it 0px).
+                with ui.column().classes('w-full lg:w-1/2 h-full self-stretch bg-dark border-l border-gray-800 flex flex-col overflow-hidden'):
+                    with ui.column().classes('w-full p-2 border-b border-gray-800'):
+                        page.render_session_stats()
                     page.render_recent_scans_header()
 
-                    with ui.column().classes('w-full flex-grow relative bg-black/20 overflow-hidden'):
-                        with ui.scroll_area().classes('w-full h-full'):
+                    with ui.column().classes('w-full flex-grow min-h-[20rem] relative bg-black/20 overflow-hidden'):
+                        with ui.scroll_area().classes('absolute inset-0').props('id="scan-recent-scroll"'):
                             page.render_live_list()
 
-        # --- TAB 2: DEBUG LAB ---
+        # --- TAB 2: REVIEW QUEUE (Non-Blocking) ---
+        with ui.tab_panel(review_tab).classes('p-0'):
+            page.review_panel = UncertaintyReviewPanel(
+                page.review_queue,
+                on_resolve=page.on_review_resolved,
+                on_undo_resolutions=page.on_review_undo_resolutions,
+                on_queue_changed=page.on_review_queue_changed,
+                panel_id='scan-uncertainty-review-panel',
+            )
+            page.review_panel.build()
+
+        # --- TAB 3: DEBUG LAB ---
         with ui.tab_panel(debug_tab):
              page.render_debug_lab()
 

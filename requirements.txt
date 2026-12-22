@@ -3,6 +3,7 @@ pydantic
 pyyaml
 requests
 aiohttp
+aiofiles
 Pillow
 opencv-python-headless<4.10
 opencv-contrib-python<4.10
@@ -15,3 +16,4 @@ numpy<2
 orjson
 beautifulsoup4
 werkzeug>=3.1,<4
+rapidfuzz

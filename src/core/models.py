@@ -1,5 +1,5 @@
 from typing import List, Optional, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 import uuid
 
 # --- Collection Models ---
@@ -10,9 +10,11 @@ class CollectionEntry(BaseModel):
     first_edition: bool = False
     quantity: int = 1
     storage_location: Optional[str] = Field(None, description="e.g., Box A, Row 2")
+    storage_position: Optional[str] = Field(None, description="Optional slot or divider, e.g., P3-S5 or Div: Handtraps")
     purchase_price: Optional[float] = 0.0
     market_value: Optional[float] = 0.0
     purchase_date: Optional[str] = None
+    scanned_at: Optional[str] = Field(None, description="When the scanner last added this entry (ISO timestamp)")
 
 class StorageDefinition(BaseModel):
     name: str
@@ -20,6 +22,11 @@ class StorageDefinition(BaseModel):
     description: Optional[str] = ""
     image_path: Optional[str] = None
     set_code: Optional[str] = None
+    layout_type: Optional[Literal["none", "binder", "box"]] = "none"
+    pages: Optional[int] = None
+    rows: Optional[int] = None
+    cols: Optional[int] = None
+    dividers: List[str] = Field(default_factory=list)
 
 class CollectionVariant(BaseModel):
     variant_id: str
@@ -46,6 +53,11 @@ class Collection(BaseModel):
     description: Optional[str] = ""
     cards: List[CollectionCard] = []
     storage_definitions: List[StorageDefinition] = []
+    # State of the file when this object was loaded or last saved (not serialized).
+    # PersistenceManager.save_collection uses it to merge changes made by others
+    # since then instead of overwriting them (#585).
+    _base_snapshot: Optional[dict] = PrivateAttr(default=None)
+    _base_path: Optional[str] = PrivateAttr(default=None)  # file the base belongs to
 
     @property
     def total_cards(self) -> int:
@@ -56,6 +68,9 @@ class Deck(BaseModel):
     main: List[int] = []
     extra: List[int] = []
     side: List[int] = []
+    # Sections of the file when this deck was loaded or last saved (see Collection).
+    _base_sections: Optional[dict] = PrivateAttr(default=None)
+    _base_path: Optional[str] = PrivateAttr(default=None)
 
 # --- Legacy Models (Deprecated) ---
 # Keeping these temporarily to prevent immediate ImportErrors in other files during refactoring
