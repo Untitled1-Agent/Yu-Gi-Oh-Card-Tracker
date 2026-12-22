@@ -903,3 +903,20 @@ def test_without_any_price_every_card_counts_the_same_and_nothing_is_an_estimate
     view = world.view(opening)
     assert set(view.costs.values()) == {300}
     assert not view.result.by_value and view.result.estimate is None and view.result.unpriced_cards == 3
+
+
+def test_a_box_still_on_its_way_is_neither_owned_nor_opened(world):
+    product_id = world.product()
+    item = world.products.get(product_id).item("EN")
+    bought = world.ledger.record(tx("buy", {"item": item, "quantity": 3, "amount": "10.00", "expected": 2})).result["id"]
+    row = world.products.stock()[0]
+    assert (row.sealed, row.expected, row.known_cost) == (1, 2, 334)
+    balance = world.ledger.book().balance()
+    assert (balance["in_stock"], balance["on_the_way"], balance["difference"]) == (334, 666, 0)
+    world.start(product_id)
+    with pytest.raises(ConflictError, match="still on its way"):
+        world.start(product_id)
+    assert (world.products.stock()[0].sealed, world.ledger.book().balance()["in_stock"]) == (0, 0)
+    world.ledger.receive(bought)
+    assert (world.products.stock()[0].sealed, world.products.stock()[0].known_cost) == (2, 666)
+    world.start(product_id)

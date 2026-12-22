@@ -109,6 +109,7 @@ class NoCatalog:
 class Stock:
     product: SealedProduct
     sealed: int = 0
+    expected: int = 0  # ordered, not confirmed as received: not in ``sealed`` and not in the costs below
     opening: int = 0
     opened: int = 0
     sold: int = 0
@@ -230,13 +231,14 @@ class ProductService:
             row = rows.get(lot.item.key) if lot.item.kind == "sealed" else None
             if row is None:
                 continue
-            row.sealed += lot.remaining
+            row.sealed += lot.on_hand
+            row.expected += lot.expected
             if lot.remaining:
                 row.lots.append(lot)
-                if lot.remaining_cost is None:
-                    row.unknown_cost_copies += lot.remaining
+                if lot.on_hand_cost is None:
+                    row.unknown_cost_copies += lot.on_hand
                 else:
-                    row.known_cost += lot.remaining_cost
+                    row.known_cost += lot.on_hand_cost
         for move in book.movements:
             row = rows.get(move.item.key) if move.item.kind == "sealed" else None
             if row is not None:

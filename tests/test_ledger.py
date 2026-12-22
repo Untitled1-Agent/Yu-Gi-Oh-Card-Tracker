@@ -80,7 +80,7 @@ def test_shipping_is_spread_by_value_and_sales_take_the_oldest_copies(world):
     assert [(m.quantity, m.proceeds, m.cost) for m in moves] == [(2, 1800, 1100), (1, 900, 800)]
     assert sum(m.result for m in moves) == 800
     assert world.ledger.book().balance() == {
-        "acquired": 2450, "not_spread": 0, "refunded": 0, "in_stock": 550, "sold": 1900, "lost": 0, "unopened_packs": 0,
+        "acquired": 2450, "not_spread": 0, "refunded": 0, "in_stock": 550, "on_the_way": 0, "sold": 1900, "lost": 0, "unopened_packs": 0,
         "unrecorded_cards": 0, "difference": 0}
 
 

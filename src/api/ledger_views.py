@@ -183,6 +183,7 @@ class BalanceOut(BaseModel):
     not_spread: str  # shipping, fees and discounts of orders in which a price is missing
     refunded: str
     in_stock: str
+    on_the_way: str  # ordered copies not confirmed as received
     sold: str
     lost: str
     unopened_packs: str
@@ -247,6 +248,7 @@ class UndoOut(ChangeOut):
 
 class StockOut(BaseModel):
     sealed: int
+    expected: int  # ordered copies on their way; not in ``sealed`` or in the costs
     opening: int
     opened: int
     sold: int
@@ -266,7 +268,7 @@ class ProductOut(BaseModel):
     @classmethod
     def of(cls, row: Stock) -> "ProductOut":
         return cls(product=row.product, missing=row.product.missing_values(), price=PriceOut.of(row.price),
-                   stock=StockOut(sealed=row.sealed, opening=row.opening, opened=row.opened, sold=row.sold,
+                   stock=StockOut(sealed=row.sealed, expected=row.expected, opening=row.opening, opened=row.opened, sold=row.sold,
                                   gone=row.gone, known_cost=eur(row.known_cost),
                                   unknown_cost_copies=row.unknown_cost_copies,
                                   lots=[LotOut.of(lot) for lot in row.lots]))

@@ -174,6 +174,19 @@ class Lot:
     def remaining(self) -> int:
         return self.quantity - self.used
 
+    @property
+    def on_hand(self) -> int:
+        """Copies the owner has: ordered copies on their way are not among them."""
+        return self.remaining - self.expected
+
+    @property
+    def expected_cost(self) -> Optional[int]:
+        return None if self.cost is None else portion(self.cost, self.quantity, self.quantity - self.expected, self.quantity)
+
+    @property
+    def on_hand_cost(self) -> Optional[int]:
+        return None if self.remaining_cost is None else self.remaining_cost - self.expected_cost
+
 
 @dataclass
 class Movement:
@@ -233,7 +246,8 @@ class Book:
             "acquired": acquired,
             "not_spread": waiting,
             "refunded": sum(l.refunded for l in self.lots.values() if l.cost is not None),
-            "in_stock": sum(l.remaining_cost for l in self.lots.values() if l.remaining_cost is not None),
+            "in_stock": sum(l.on_hand_cost for l in self.lots.values() if l.on_hand_cost is not None),
+            "on_the_way": sum(l.expected_cost for l in self.lots.values() if l.expected and l.expected_cost is not None),
             "sold": sum(m.cost for m in self.movements if m.type == "sell" and m.cost is not None),
             "lost": sum(m.cost for m in self.movements if m.type == "adjust" and m.cost is not None),
             "unopened_packs": sum(o.unopened_cost or 0 for o in self.openings.values()),

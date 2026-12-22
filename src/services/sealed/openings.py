@@ -210,7 +210,7 @@ class OpeningService:
                 continue
             if prefix in product.set_codes or any(c.item.key == card.item().key for c in product.fixed_cards):
                 known = found.setdefault((product.id, speaks), ClosedProduct(product.id, product.name, speaks, 0, lot.id))
-                known.copies += lot.remaining
+                known.copies += lot.on_hand
         return list(found.values())
 
     @staticmethod
@@ -294,6 +294,9 @@ class OpeningService:
         if not lots:
             raise ConflictError(f"no sealed copy of {product.name} is in stock"
                                 + (f" in {language}" if language else "") + "; add it first")
+        lots, ordered = [lot for lot in lots if lot.on_hand > 0], lots
+        if not lots:
+            raise ConflictError(f"{product.name} is still on its way; confirm first that it arrived", ordered[0].transaction_id)
         in_time = [lot for lot in lots if lot.date <= day]
         if not in_time:
             raise ConflictError(f"{product.name} was bought on {min(l.date for l in lots)}, after the opening day {day}")
@@ -348,7 +351,7 @@ class OpeningService:
         known = {p.source_ref: p for p in pulls.values() if p.source_ref}
         arrived = _arrived(transactions)
         waiting = [lot for lot in lots if lot.expected]
-        sealed = [lot for lot in sorted(lots, key=lambda l: (l.date, l.seq)) if lot.item.kind == "sealed" and lot.remaining]
+        sealed = [lot for lot in sorted(lots, key=lambda l: (l.date, l.seq)) if lot.item.kind == "sealed" and lot.on_hand]
         names = _order_names(transactions)
         placed: Dict[str, int] = defaultdict(int)  # ordered copies used up by earlier cards of this list
         out = []

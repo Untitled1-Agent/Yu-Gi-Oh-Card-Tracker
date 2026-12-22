@@ -144,7 +144,7 @@ async def balance() -> BalanceOut:
     """Check that every known cent of cost is accounted for."""
     book = await call(ledger.ledger_service.book)
     return BalanceOut(**{name: eur(value) for name, value in book.balance().items()},
-                      unknown_cost_copies=sum(lot.remaining for lot in book.lots.values() if lot.cost is None),
+                      unknown_cost_copies=sum(lot.on_hand for lot in book.lots.values() if lot.cost is None),
                       not_spread_unknown=sum(1 for value in book.not_spread.values() if value is None))
 
 
