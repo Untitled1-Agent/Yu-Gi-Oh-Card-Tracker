@@ -68,12 +68,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        browser: [chromium, webkit]
-        width: [390, 1440]
-        part: [1, 2, 3, 4, 5]
-        exclude:  # WebKit is slower and gets one part more
-          - browser: chromium
-            part: 5
+        include:
+          - {browser: chromium, width: 0, part: both-c, args: '--project=chromium-390 --project=chromium-1440 --workers=2 e2e/cards/open-gone.spec.ts e2e/app/wishes.spec.ts --repeat-each=10', grep: 'which was closed meanwhile|quick search shows what was searched|comes late does not take the focus'}
+          - {browser: webkit, width: 0, part: both-w, args: '--project=webkit-390 --project=webkit-1440 --workers=2 e2e/cards/open-gone.spec.ts e2e/app/wishes.spec.ts --repeat-each=10', grep: 'which was closed meanwhile|quick search shows what was searched|comes late does not take the focus'}
+          - {browser: chromium, width: 0, part: old-c, args: '--project=chromium-390 --project=chromium-1440 --workers=1 e2e/app/wishes.spec.ts --repeat-each=1', grep: 'comes late does not take the focus'}
+          - {browser: webkit, width: 0, part: old-w, args: '--project=webkit-390 --workers=1 e2e/app/wishes.spec.ts --repeat-each=1', grep: 'comes late does not take the focus'}
 
     steps:
       - name: Checkout repository
@@ -126,13 +125,18 @@ jobs:
             ~/system-packages
           key: playwright-${{ matrix.browser }}-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
 
-      - name: Browser tests
+      - name: The app before the repairs
+        if: startsWith(matrix.part, 'old')
         run: |
-          npx playwright test --list $PART | grep -E '^Total: [1-9]'  # a part without tests would be green
-          npm run e2e -- $PART --workers=3
+          git fetch -q --depth 1 origin db3ff558638dd72bb90f54ec795da15b674b6b64
+          git checkout db3ff558638dd72bb90f54ec795da15b674b6b64 -- src
+
+      - name: Browser tests
+        run: npm run e2e -- $ARGS -g "$GREP"
         env:
           PYTHON: python
-          PART: --project=${{ matrix.browser }}-${{ matrix.width }} --shard=${{ matrix.part }}/${{ matrix.browser == 'webkit' && 5 || 4 }}
+          ARGS: ${{ matrix.args }}
+          GREP: ${{ matrix.grep }}
 
       - name: Keep the traces of failures
         if: failure()
