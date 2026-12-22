@@ -63,7 +63,7 @@ redacted anywhere, including summaries, reasons and ids.
 | `banlist` | banlist name | Banlist downloads and edits |
 | `settings` | `config`, `scanner_config` | Application and scanner settings |
 | `api_key` | key id | Key create and revoke from Settings, the CLI or the API (public fields only) |
-| `ledger`, `sealed_product`, `opening` | transaction, product or opening id | Every operation of the ledger (`docs/Ledger.md`): changed records before and after, `metadata.operation_id` for undo |
+| `ledger`, `sealed_product`, `opening` | transaction, product or opening id | Every operation of the ledger (`docs/Ledger.md`): changed records before and after, `metadata.operation_id` for undo, `metadata.ledger` to rebuild a damaged ledger line |
 | `purchase`, `backup`, ... | | Free entity types for features that call the API below |
 
 Collection saves compare against a cached snapshot of the last saved or loaded state (checked
