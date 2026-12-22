@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from nicegui.storage import set_storage_secret
 
 import main
-from src.api import routes_ledger, routes_openings, routes_sealed
+from src.api import routes_imports, routes_ledger, routes_openings, routes_sealed
 from src.api.auth import iter_routes
 from src.services import auth_middleware
 from src.services.api_key_service import ApiKeyService, FailedAttemptLimiter
@@ -31,6 +31,15 @@ LEDGER_SCOPE_TABLE = {
     ("POST", "/api/v1/ledger/repair"): "admin",
     ("GET", "/api/v1/ledger/operations"): "read",
     ("POST", "/api/v1/ledger/undo"): "write",
+    ("GET", "/api/v1/imports"): "read",
+    ("POST", "/api/v1/imports"): "write",
+    ("GET", "/api/v1/imports/{import_id}"): "read",
+    ("PATCH", "/api/v1/imports/{import_id}"): "write",
+    ("DELETE", "/api/v1/imports/{import_id}"): "write",
+    ("GET", "/api/v1/imports/{import_id}/rows"): "read",
+    ("PATCH", "/api/v1/imports/{import_id}/rows/{row_id}"): "write",
+    ("POST", "/api/v1/imports/{import_id}/rows/batch"): "write",
+    ("GET", "/api/v1/imports/{import_id}/rows/{row_id}/printings"): "read",
     ("GET", "/api/v1/sealed/products"): "read",
     ("POST", "/api/v1/sealed/products"): "write",
     ("GET", "/api/v1/sealed/products/{product_id}"): "read",
@@ -99,7 +108,7 @@ def dump(one):
 
 
 def test_every_route_is_listed_and_enforces_its_scope(api):
-    present = {(method, route.path) for module in (routes_ledger, routes_openings, routes_sealed)
+    present = {(method, route.path) for module in (routes_imports, routes_ledger, routes_openings, routes_sealed)
                for route in iter_routes(module.router.routes) for method in route.methods}
     assert present == set(LEDGER_SCOPE_TABLE)
     for (method, path), needed in LEDGER_SCOPE_TABLE.items():
