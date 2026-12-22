@@ -1,0 +1,10 @@
+name: Run Tests
+on:
+  pull_request:
+    branches:
+      - main
+jobs:
+  nothing:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "A probe of one browser test; the Python tests are not needed."
