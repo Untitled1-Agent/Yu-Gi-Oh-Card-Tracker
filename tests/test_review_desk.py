@@ -154,41 +154,112 @@ def test_undoing_an_answer_leaves_no_copy_in_review(scanner):
 UNREAD_EDITION = dict(reason="edition", first_edition=value(None))
 
 
-def test_the_language_of_a_corrected_code_is_taken_from_the_code(scanner):
-    """EN was only known from the code that the person says is wrong."""
-    ask(scanner, **UNREAD_EDITION)
-    (answered,) = scanner.desk.resolve(["a"], Answer(set_code="AAA-DE001", rarity="Ultra Rare", image_id=1, first_edition=False))
-    assert (answered.set_code, answered.language, answered.derived) == ("AAA-DE001", "DE", ("language",))
+LETTERS = [("EN", "AAA-DE001", "AAA-EN001"), ("DE", "AAA-EN001", "AAA-DE001"), ("FR", "AAA-EN001", "AAA-FR001"), ("DE", "AAA-FR001", "AAA-DE001"),
+           ("EN", "AAA-AE001", "AAA-AE001"), ("DE", "AAA-001", "AAA-001"), ("EN", "AAA-001", "AAA-001")]
 
 
-def test_a_corrected_code_without_a_region_leaves_the_language_open(scanner):
-    ask(scanner, **UNREAD_EDITION)
-    answer = dict(set_code="AAA-001", rarity="Ultra Rare", image_id=1, first_edition=False)
-    refused(lambda: scanner.desk.resolve(["a"], Answer(**answer)), "language_needed")
-    (answered,) = scanner.desk.resolve(["a"], Answer(**answer, language="DE"))
-    assert (answered.language, answered.derived) == ("DE", ())
+@pytest.mark.parametrize("sure", [True, False])
+@pytest.mark.parametrize("language, typed, stored", LETTERS)
+def test_a_typed_code_chooses_the_printing_and_never_the_language(scanner, language, typed, stored, sure):
+    """K1-01. In the scan list and in Review, also if the person says that the catalog lacks it."""
+    card = dict(set_code=value(f"BBB-{language}007"), language=value(language))
+    scanner.scan(shows(seen(**card)))
+    ask(scanner, "b", **card)
+    (item,) = scanner.session.edit(["a"], scanner.desk.corrected_by_code("a", typed, "Common", image_id=1, not_in_catalog=sure))
+    (answered,) = scanner.desk.resolve(["b"], Answer(set_code=typed, rarity="Common", image_id=1, not_in_catalog=sure))
+    for one in (item, answered):
+        assert (one.set_code, one.language, one.rarity) == (stored, language, "Common")
 
 
-def test_a_language_the_picture_showed_must_not_contradict_the_code(scanner):
+def test_the_language_that_is_sent_with_a_typed_code_counts(scanner):
+    scanner.scan(shows(seen(**GERMAN)))
+    ask(scanner, "b", **GERMAN)
+    (item,) = scanner.session.edit(["a"], {"language": "EN", **scanner.desk.corrected_by_code("a", "AAA-EN001", "Common", language="EN")})
+    (answered,) = scanner.desk.resolve(["b"], Answer(set_code="AAA-EN001", rarity="Common", image_id=1, language="EN"))
+    assert [(one.set_code, one.language, one.derived) for one in (item, answered)] == [("AAA-EN001", "EN", ())] * 2
+
+
+@pytest.mark.parametrize("typed", ["AAA-EN001", "AAA-DE001", "AAA-FR001"])
+def test_a_language_the_picture_showed_stays_whatever_code_is_typed(scanner, typed):
     ask(scanner, reason="set_code", set_code=value(None), language=value("DE"))
-    answer = dict(rarity="Ultra Rare", image_id=1, first_edition=False)
-    refused(lambda: scanner.desk.resolve(["a"], Answer(**answer, set_code="AAA-EN001")), "language_needed")
-    assert scanner.desk.resolve(["a"], Answer(**answer, set_code="AAA-DE001"))[0].language == "DE"
+    (item,) = scanner.desk.resolve(["a"], Answer(rarity="Ultra Rare", image_id=1, first_edition=False, set_code=typed))
+    assert (item.set_code, item.language) == ("AAA-DE001", "DE")
 
 
-def test_correcting_a_ready_card_to_another_region_changes_its_language(scanner):
-    scanner.scan(shows(seen(set_code=value("AAA-DE001"), language=value("DE"))))
-    english = next(p for p in scanner.desk.printings.of(1) if p.set_code == "AAA-EN001")
-    (item,) = scanner.session.edit(["a"], scanner.desk.corrected("a", english.id))
-    assert (item.set_code, item.language, item.derived) == ("AAA-EN001", "EN", ("language",))
-    said = {**scanner.desk.corrected("a", english.id, language="IT"), "language": "IT"}
-    refused(lambda: scanner.session.edit(["a"], said), "contradiction")
+GERMAN = dict(set_code=value("AAA-DE001"), language=value("DE"))
+
+
+def printing(scanner, code, rarity, card_id=1):
+    return next(p for p in scanner.desk.printings.of(card_id) if (p.set_code, p.rarity) == (code, rarity))
+
+
+@pytest.mark.parametrize("code, rarity, card_id, written", [("AAA-EN001", "Common", 1, "AAA-DE001"), ("BBB-EN007", "Rare", 1, "BBB-DE007"),
+                                                            ("AAA-EN002", "Common", 2, "AAA-DE002")])
+def test_a_german_card_stays_german_when_only_its_printing_is_corrected(scanner, code, rarity, card_id, written):
+    """The catalog names the printings by their English codes. Language, edition, condition and place of the card stay."""
+    scanner.scan(shows(seen(**GERMAN, first_edition=value(True))))
+    before = scanner.session.edit(["a"], {"condition": "Played", "storage": "Binder", "position": "P1"})[0]
+    (item,) = scanner.session.edit(["a"], scanner.desk.corrected("a", printing(scanner, code, rarity, card_id).id, card_id))
+    assert (item.set_code, item.rarity, item.card_id, item.language) == (written, rarity, card_id, "DE")
+    kept = ("first_edition", "condition", "storage", "position", "derived", "state")
+    assert [getattr(item, name) for name in kept] == [getattr(before, name) for name in kept] and item.condition == "Played"
+    assert item.variant_id is None and not item.new_printing  # the English one of the catalog is another variant
+
+
+@pytest.mark.parametrize("by_id", [True, False])
+@pytest.mark.parametrize("code, rarity, image, written", [("AAA-EN001", "Common", 1, "AAA-DE001"), ("BBB-EN007", "Rare", 11, "BBB-DE007")])
+def test_a_german_card_stays_german_when_only_its_printing_is_answered(scanner, by_id, code, rarity, image, written):
+    ask(scanner, **GERMAN)
+    wanted = next(p for p in scanner.desk.printings.of(1) if (p.set_code, p.rarity, p.image_id) == (code, rarity, image))
+    (item,) = scanner.desk.resolve(["a"], Answer(choice_id=wanted.id) if by_id else Answer(set_code=code, rarity=rarity, image_id=image))
+    assert (item.state, item.set_code, item.rarity, item.image_id, item.language) == ("ready", written, rarity, image, "DE")
+    assert (item.derived, item.new_printing) == ((), False)
+
+
+def test_another_language_is_said_not_concluded_from_the_catalog(scanner):
+    scanner.scan(shows(seen(**GERMAN)))
+    english = printing(scanner, "AAA-EN001", "Common").id
+    for language, code in (("IT", "AAA-IT001"), ("EN", "AAA-EN001")):
+        (item,) = scanner.session.edit(["a"], {"language": language, **scanner.desk.corrected("a", english, language=language)})
+        assert (item.set_code, item.language) == (code, language)
+
+
+def test_a_printing_that_does_not_exist_in_the_language_of_the_card_is_asked_about(scanner):
+    from tests import scan_helpers
+
+    cards = scan_helpers.catalog()
+    cards["en"][0].card_sets.append(cards["en"][0].card_sets[0].model_copy(update={"set_code": "CCC-001", "variant_id": "old"}))
+    scanner.desk.printings._cards = lambda: cards
+    scanner.scan(shows(seen(**GERMAN)))
+    ask(scanner, "b", **GERMAN)
+    old = printing(scanner, "CCC-001", "Ultra Rare").id
+    for error in (refused(lambda: scanner.desk.corrected("a", old), "language_needed"), refused(lambda: scanner.desk.resolve(["b"], Answer(choice_id=old)), "language_needed")):
+        assert error.current["code_language"] == "EN"
+    assert scanner.session.edit(["a"], {"language": "EN", **scanner.desk.corrected("a", old, language="EN")})[0].set_code == "CCC-001"
+    assert scanner.desk.resolve(["b"], Answer(choice_id=old, language="EN"))[0].language == "EN"
+
+
+def test_a_card_that_only_looks_german_is_asked_about_and_the_answer_writes_its_code(scanner):
+    ask(scanner, reason="set_code", set_code=value(None), language=value("DE", "suggested"))
+    choice = printing(scanner, "AAA-EN001", "Common").id
+    assert refused(lambda: scanner.desk.resolve(["a"], Answer(choice_id=choice)), "language_needed").current["code_language"] == "DE"
+    (item,) = scanner.desk.resolve(["a"], Answer(choice_id=choice, language="DE"))
+    assert (item.set_code, item.language) == ("AAA-DE001", "DE")
+
+
+def test_the_german_printing_of_the_catalog_is_taken_if_there_is_one(scanner):
+    from tests import scan_helpers
+
+    cards = scan_helpers.catalog()
+    cards["en"][0].card_sets.append(cards["en"][0].card_sets[1].model_copy(update={"set_code": "AAA-DE001", "variant_id": "german"}))
+    scanner.desk.printings._cards = lambda: cards
+    scanner.scan(shows(seen(**GERMAN)))
+    assert scanner.desk.corrected("a", printing(scanner, "AAA-EN001", "Common").id)["variant_id"] == "german"
 
 
 @pytest.mark.parametrize("region,language", [("DE", "DE"), ("FR", "FR"), ("IT", "IT"), ("SP", "ES"), ("PT", "PT"), ("JP", "JP"), ("KR", "KR")])
-@pytest.mark.parametrize("read", [value("EN"), value(None), value("EN", "unsure")])
-def test_every_region_in_a_chosen_code_says_the_language(scanner, region, language, read):
-    ask(scanner, reason="set_code", set_code=value("AAA-EN001", "unsure") if read.value else value(None), language=read)
+def test_every_region_in_a_typed_code_says_the_language_if_none_is_known(scanner, region, language):
+    ask(scanner, reason="set_code", set_code=value(None), language=value(None))
     answer = Answer(set_code=f"AAA-{region}001", rarity="Ultra Rare", image_id=1, first_edition=False)
     (answered,) = scanner.desk.resolve(["a"], answer)
     assert (answered.language, answered.derived) == (language, ("language",))
@@ -202,17 +273,17 @@ def test_an_open_language_follows_from_the_code_that_was_read(scanner):
     assert (answered.language, answered.derived) == ("DE", ("language",))
 
 
-def test_text_in_another_language_is_asked_about_with_the_one_of_the_code_first(scanner):
-    ask(scanner, reason="set_code", set_code=value(None), language=value("DE"))
+def test_text_that_only_looks_like_another_language_is_asked_about_with_that_one_first(scanner):
+    ask(scanner, reason="set_code", set_code=value(None), language=value("DE", "suggested"))
     error = refused(lambda: scanner.desk.resolve(["a"], Answer(rarity="Ultra Rare", image_id=1, first_edition=False, set_code="AAA-FR001")), "language_needed")
-    assert error.current["code_language"] == "FR"
+    assert error.current["code_language"] == "DE"
 
 
 @pytest.mark.parametrize("code,language", [("AAA-DE001", "EN"), ("AAA-DE001", "FR"), ("AAA-EN001", "DE"), ("AAA-JP001", "EN")])
-def test_a_code_and_a_language_that_exclude_each_other_are_refused_everywhere(scanner, code, language):
+def test_a_card_never_has_a_code_that_excludes_its_language(scanner, code, language):
     ask(scanner)
-    error = refused(lambda: scanner.desk.resolve(["a"], Answer(**{**CLEAR, "set_code": code, "language": language}, not_in_catalog=True)), "contradiction")
-    assert code in str(error) and language in str(error)
+    (item,) = scanner.desk.resolve(["a"], Answer(**{**CLEAR, "set_code": code, "language": language}, not_in_catalog=True))
+    assert (item.set_code, item.language) == (f"AAA-{language}001", language)  # the language is said, the code only chooses the printing
     scanner.scan(shows(seen("b", set_code=value(code), language=value(language_of_code(code)))))
     before = scanner.session.item("b")
     assert before.state == "ready"
@@ -382,11 +453,11 @@ def test_a_chosen_code_without_a_region_is_english_unless_the_text_says_somethin
     scanner.desk.printings._cards = lambda: old
     put(scanner, likely=(likely("AAA-EN001", "Common", read=True),), **{**OPEN_CODE, "language": read})
     said = Answer(card_id=1, set_code="AAA-001", rarity="Ultra Rare", image_id=1, first_edition=False)
-    if asks and read.state != "certain":
+    if asks:  # a German card has no such code, also if its text was read for certain
         refused(lambda: scanner.desk.resolve(["a"], said), "language_needed")
     else:
         (done,) = scanner.desk.resolve(["a"], said)
-        assert (done.language, done.derived) == (("DE", ()) if asks else ("EN", ("language",)))
+        assert (done.language, done.derived) == ("EN", ("language",))
 
 
 def test_an_order_without_a_read_code_says_nothing(scanner):
@@ -512,5 +583,5 @@ def test_a_scanned_card_can_get_any_set_code_and_rarity(scanner):
     refused(lambda: scanner.desk.corrected_by_code("a", "AAA-EN001", "Secret Rare"), "printing_unknown")
     refused(lambda: scanner.desk.corrected_by_code("a", "lobe001", "Rare", not_in_catalog=True), "set_code_unclear")
     said = scanner.desk.corrected_by_code("a", "aaa en009", "Secret Rare", image_id=1, not_in_catalog=True)
-    assert (said["set_code"], said["rarity"], said["new_printing"], said["language"]) == ("AAA-EN009", "Secret Rare", True, "EN")
+    assert (said["set_code"], said["rarity"], said["new_printing"]) == ("AAA-EN009", "Secret Rare", True) and "language" not in said
     assert not scanner.desk.corrected_by_code("a", "AAA-EN001", "common", image_id=1)["new_printing"]

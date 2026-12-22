@@ -26,6 +26,42 @@ export function codeForLanguage(code: string, language: string, regions: Regions
   return `${prefix}-${letter ?? language}${number}`;
 }
 
+/**
+ * True if the right printing exists only in English, as its code has no letters for a language, but the copy is in
+ * another one: then its owner has to say what it is. As `corrected_to` on the server.
+ */
+export function asksLanguage(code: string, before: { code: string; language: string | undefined }, regions: Regions): boolean {
+  const named = (one: string) => splitSetCode(one, regions)[1] !== "";
+  return before.language !== undefined && before.language !== "EN" && !named(code) && (before.code === "" || named(before.code));
+}
+
+/**
+ * How a printing of the catalog is written on a card of this language. Asian English is English and stays as it is, like
+ * every code that fits already. As on the server, when only the printing of a scanned card is chosen.
+ */
+export function codeOnCard(code: string, language: string | null | undefined, regions: Regions): string {
+  const region = splitSetCode(code, regions)[1];
+  return !language || !region || regions[region] === (regions[language] ?? language) ? code : codeForLanguage(code, language, regions);
+}
+
+const keyOf = ({ code, rarity, image_id: image }: { code: string; rarity: string; image_id: number | null }) => `${code}|${rarity}|${image}`;
+
+/**
+ * The printings of the catalog as they are on a card of this language, each once: LOB-EN001 and LOB-DE001 are the same
+ * one for a German card. `set_code` stays the one of the catalog, `code` is the one to show.
+ */
+export function onCard<One extends { set_code: string; rarity: string; image_id: number | null }>(printings: readonly One[], language: string | null | undefined, regions: Regions): (One & { code: string })[] {
+  const shown = printings.map((one) => ({ ...one, code: codeOnCard(one.set_code, language, regions) }));
+  const exact = new Set(shown.filter((one) => one.code === one.set_code).map(keyOf));
+  const seen = new Set<string>();
+  return shown.filter((one) => {
+    const key = keyOf(one);
+    if (seen.has(key) || (one.code !== one.set_code && exact.has(key))) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 /** The code without its region, so that prints of all languages are equal: `LOB-DE001` becomes `LOB-001`. */
 export function withoutRegion(code: string, regions: Regions): string {
   const [prefix, region, number] = splitSetCode(code, regions);

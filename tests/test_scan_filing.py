@@ -304,6 +304,16 @@ def test_after_a_crash_in_the_middle_each_card_is_there_once(box):
     assert copies(box) == 1 and packs(box, opening) == {"a": 1} and states(box) == {"a": ("saved", None)}
 
 
+def test_a_saved_german_card_stays_german_when_only_its_printing_is_corrected(box, answers):
+    opening = box.running_box(language="DE")
+    box.desk.scan(tde("a", 1, set_code=value("TDE-DE001"), language=value("DE"), variant_id=None))
+    assert packs(box, opening) == {"a": 1}
+    (listed,) = box.desk.desk.printings.of(1002)
+    item, _ = box.filer.correct("a", box.session.item("a").revision, box.desk.desk.corrected("a", listed.id, 1002))
+    assert (item.set_code, item.language) == ("TDE-DE002", "DE") and packs(box, opening) == {"a": 1}
+    assert [(v.set_code, e.language, e.quantity) for c in box.store.load_collection("main.json").cards for v in c.variants for e in v.entries] == [("TDE-DE002", "DE", 1)]
+
+
 def test_a_saved_card_is_moved_released_corrected_and_taken_out(box):
     opening = box.running_box()
     box.desk.scan(tde("a", 1))
@@ -458,6 +468,17 @@ def test_a_full_disk_at_the_undo_list_does_not_deny_what_is_saved(box, monkeypat
     assert box.filer.say({"a": box.session.item("a").revision}, None) and packs(box, opening) == {}
     box.filer.say({"a": box.session.item("a").revision}, opening)
     assert box.filer.take_out("a", box.session.item("a").revision) and copies(box) == 0
+
+
+def test_a_german_copy_in_a_pack_stays_german_when_the_list_corrects_its_edition(box):
+    opening = box.running_box()
+    box.desk.scan(tde("a", set_code=value("TDE-DE001"), language=value("DE")))
+    if box.session.item("a").state != "saved":
+        box.filer.say({"a": box.session.item("a").revision}, opening)
+        box.desk.work()
+    box.filer.correct("a", box.session.item("a").revision, {"first_edition": True})
+    [(variant, entry)] = [(v, e) for c in box.store.load_collection("main.json").cards for v in c.variants for e in v.entries]
+    assert (variant.set_code, entry.language, entry.first_edition) == ("TDE-DE001", "DE", True)
 
 
 def test_cards_wait_while_their_collection_is_gone_and_go_into_no_other_one(box):

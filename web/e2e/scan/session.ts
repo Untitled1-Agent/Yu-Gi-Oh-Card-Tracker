@@ -1,33 +1,15 @@
 import { expect as plain, type Page } from "@playwright/test";
 
 import { test as base } from "../quiet";
-import { change, makeCollection, ownPreferences, signIn } from "../app/helpers";
+import { alone, WAITS } from "../lock";
+import { change, makeCollection, ownPreferences } from "../app/helpers";
 import { fakeCamera } from "./fakeCamera";
 
 /** The tests share one server with others: a card may take a while to be read. */
 export const expect = plain.configure({ timeout: 15_000 });
 
-const LOCK = "Scan tests";
-
-/**
- * There is one scan session in an installation, and all tests share one server. So one test at a time has it: whoever
- * can create the collection called LOCK. The waiting does not count as time of the test.
- */
-export const test = base.extend<{ alone: void }>({
-  alone: [
-    async ({ page }, use) => {
-      await signIn(page);
-      const path = `/api/v1/collections/${encodeURIComponent(LOCK)}.json`;
-      const headers = { "X-OpenYuGi-Client": "web" };
-      await expect(async () => {
-        expect((await page.request.post("/api/v1/collections", { data: { name: LOCK }, headers })).ok()).toBe(true);
-      }).toPass({ timeout: 600_000, intervals: [500] });
-      await use();
-      await page.request.delete(path, { headers });
-    },
-    { auto: true, timeout: 620_000 },
-  ],
-});
+/** There is one scan session in an installation, and all tests share one server. */
+export const test = base.extend<{ alone: void }>({ alone: [({ page }, use) => alone(page, "Scan tests", use), WAITS] });
 
 const START = {
   defaults: { language: "EN", condition: "Near Mint", storage: null }, same_for_all: { language: null, first_edition: null, mixed_editions: false },

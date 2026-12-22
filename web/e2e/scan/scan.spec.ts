@@ -770,6 +770,66 @@ test("a scanned card can become a printing the catalog does not have, once someb
   expect(await items(page)).toMatchObject([{ state: "ready", set_code: "DS98-EN003", rarity: "Common" }]);
 });
 
+test("a German card stays German when only its printing is corrected", async ({ page }) => {
+  await emptySession(page, "German");
+  await scanned(page, { number: 51 });
+  await page.goto("/scan/session");
+  const row = page.getByRole("list", { name: "Scanned cards" }).getByRole("button", { name: / 51/ }).first();
+  const dialog = page.getByRole("dialog").filter({ has: page.getByLabel("Printing") });
+  const printing = dialog.getByLabel("Printing");
+  await row.click();
+  await dialog.getByLabel("Language").selectOption({ label: "German" });
+  await expect(printing.locator("option:checked")).toContainText("-DE051"); // the same printing, as it is on the card
+  await dialog.getByRole("button", { name: "Change", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const [before] = await items(page);
+  expect(before).toMatchObject({ language: "DE", set_code: expect.stringContaining("-DE051") as unknown });
+  await row.click();
+  const other = printing.locator("option:not(:checked)").first();
+  await expect(other).toContainText("-DE");
+  await printing.selectOption((await other.getAttribute("value"))!);
+  await dialog.getByRole("button", { name: "Change", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const [after] = await items(page);
+  expect(after).toMatchObject({ language: "DE", condition: before!.condition, first_edition: before!.first_edition, set_code: expect.stringContaining("-DE") as unknown });
+  expect([after!.set_code, after!.rarity]).not.toEqual([before!.set_code, before!.rarity]);
+});
+
+test("a typed set code never changes the language by itself; the page says so, and one press does", async ({ page }) => {
+  await emptySession(page, "Typed code");
+  await scanned(page, { number: 12 });
+  const [one] = await items(page);
+  const [english, german] = [one!.set_code as string, (one!.set_code as string).replace("-EN", "-DE")];
+  await page.goto("/scan/session");
+  const row = page.getByRole("list", { name: "Scanned cards" }).getByRole("button", { name: / 12/ }).first();
+  const dialog = page.getByRole("dialog").filter({ has: page.getByLabel("Printing") });
+  const save = async () => {
+    await dialog.getByRole("button", { name: "Change", exact: true }).click();
+    await expect(dialog).toBeHidden();
+  };
+  const type = async (code: string) => {
+    await row.click();
+    await dialog.getByLabel("Printing").selectOption({ label: "Another set code or rarity" });
+    await dialog.getByLabel("Set code").fill(code);
+    await dialog.getByLabel("Set code").blur();
+  };
+  await row.click();
+  await dialog.getByLabel("Language").selectOption({ label: "German" });
+  await save();
+  await type(english.toLowerCase().replace("-", " "));
+  await expect(dialog.getByText(`Language stays German: ${german}.`)).toBeVisible();
+  await expectNoSidewaysScroll(page);
+  await expectAccessible(page, ".dialog");
+  await save();
+  expect(await items(page)).toMatchObject([{ set_code: german, language: "DE" }]);
+  await type(english);
+  await dialog.getByRole("button", { name: "Change to English" }).click();
+  await expect(dialog.getByText("Language stays")).toHaveCount(0);
+  await expect(dialog.getByLabel("Language")).toHaveValue("EN");
+  await save();
+  expect(await items(page)).toMatchObject([{ set_code: english, language: "EN" }]);
+});
+
 test("several cards take what is set for new cards, and the choice is remembered", async ({ page }) => {
   await emptySession(page, "Update", ["Staples Box"]);
   await scanned(page, { number: 3 }, { number: 5 });

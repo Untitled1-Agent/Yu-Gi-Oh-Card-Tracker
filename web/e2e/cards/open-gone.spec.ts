@@ -1,8 +1,8 @@
 import { type Browser, expect, type Page } from "@playwright/test";
 
-import { test } from "../quiet";
+import { alone, CHOICE, test, WAITS } from "../lock";
 import { change, makeCollection, openSignedIn, ownCollection, signIn } from "../app/helpers";
-import { copiesIn as saved, emptySession, scanned, test as scanTest } from "../scan/session";
+import { copiesIn as saved, emptySession, scanned, test as withSession } from "../scan/session";
 import { noSealed, opened, openingsNow } from "../sealed/helpers";
 
 declare const Buffer: { from: (text: string) => never }; // no Node types are installed
@@ -45,7 +45,7 @@ const watch = (page: Page) => page.evaluate(() => {
 });
 const seen = (page: Page) => page.evaluate(() => (window as unknown as { names: string[] }).names);
 
-test.describe.configure({ mode: "default" }); // one after the other: they share the choices of the server
+test.describe.configure({ mode: "default" }); // one after the other, so that no more than one of them waits
 
 test("Undo of a merge goes back to the collection before it, however late the answer is", async ({ page }) => {
   const { first, together } = await merged(page);
@@ -176,6 +176,9 @@ test("a second device never shows another collection while one is renamed", asyn
   await expect.poll(() => seen(page)).toEqual([nameOf(old), now]);
   await expect(toast(page, "You are now in")).toBeHidden();
 });
+
+/** The scan session first, then the choice, in every test: so none waits for another one that waits for it. */
+const scanTest = withSession.extend<{ choice: void }>({ choice: [({ page, alone: session }, use) => alone(page, CHOICE, () => use(session)), WAITS] });
 
 /** Scanning into an opened product, with the real choices of the server and nothing chosen for scans. */
 async function scanning(page: Page, name: string): Promise<string> {

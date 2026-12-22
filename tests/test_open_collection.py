@@ -255,3 +255,13 @@ def test_a_deleted_one_that_is_brought_back_is_open_again_unless_somebody_chose_
     choose(web, "Gamma")
     web("POST", f"/collections/deleted/{gone['deleted_id']}/restore")
     assert target(web) == ("Gamma.json", None)
+
+
+@pytest.mark.parametrize("happens", [("POST", "/collections/beta.json/rename", {"new_name": "Delta"}), ("DELETE", "/collections/beta.json")])
+def test_after_damage_a_rename_or_deletion_does_not_bring_back_the_older_choices(web, happens):
+    choose(web, "Gamma")
+    with open(preferences.preferences_path(), "w", encoding="utf-8") as file:
+        file.write("{damaged")
+    web(*happens)
+    assert preferences.load_preferences()[preferences.OLDER] is True
+    assert target(web) == (None, None)  # several, and nobody knows which one: it asks

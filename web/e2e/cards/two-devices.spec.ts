@@ -3,7 +3,7 @@ import { expect, type Locator, type Page } from "@playwright/test";
 import { change, expectAccessible, makeCollection, openSignedIn } from "../app/helpers";
 import { addScan } from "../card/helpers";
 import { entriesOf, line, ownName, record } from "../money/helpers";
-import { test } from "../quiet";
+import { test } from "../lock";
 
 const COPY = { card_id: 1002, variant_id: "v2-0", set_code: "DS12-EN002", rarity: "Super Rare" };
 const nameOf = (file: string) => file.replace(".json", "");
@@ -65,7 +65,7 @@ async function sale(page: Page, buyer: string): Promise<Locator> {
   return window;
 }
 
-test.describe.configure({ mode: "default" }); // one after the other: they share the choices of the server
+test.describe.configure({ mode: "default" }); // one after the other, so that no more than one of them waits
 
 test("a sale takes its cards out of the collection it was written for", async ({ page }) => {
   const { here, there } = await two(page);

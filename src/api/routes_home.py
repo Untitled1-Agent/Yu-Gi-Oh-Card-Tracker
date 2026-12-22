@@ -1,7 +1,6 @@
 """What the start page shows besides the cards (``/api/v1/home``)."""
 
 import asyncio
-import json
 import logging
 import time
 from datetime import date
@@ -11,24 +10,20 @@ from fastapi import Query
 
 from src.api import common
 from src.api.common import _io_bound, make_router
-from src.api.models_home import AddedCopies, HomeMoney, HomeStatus, RunningOpening, WaitingImport
-from src.services import updates
+from src.api.models_home import AddedCopies, HomeMoney, HomeStatus, OwnChangesOpen, RunningOpening, WaitingImport
+from src.services import scanning, updates
+from src.services.catalog_overlay import OverlayDamaged, OverlayLost
 from src.services.import_drafts import service as drafts
 from src.services.purchases_service import purchases_service
 from src.services.sealed import openings
+from src.services.ygo_api import ygo_service
 
 logger = logging.getLogger(__name__)
 router = make_router("home")
-REVIEW_FILE = "data/review_queue.json"
 
 
 def _scans_to_check() -> int:
-    """Read directly: the service would set a damaged file aside, and this only looks."""
-    try:
-        with open(REVIEW_FILE, encoding="utf-8") as handle:
-            return sum(item.get("status", "pending") == "pending" for item in json.load(handle)["items"])
-    except FileNotFoundError:
-        return 0
+    return scanning.scan_session.counts()["needs_review"]
 
 
 def _openings() -> List[RunningOpening]:
@@ -49,6 +44,18 @@ def _failed_updates() -> List[str]:
     return [source["title"] for source in updates.update_scheduler.status()["sources"] if source["on"] and source["last_error"]]
 
 
+def _own_changes() -> OwnChangesOpen:
+    overlay = ygo_service.overlay
+    try:
+        with overlay.lock():  # a decision is told to every page before it is written completely
+            overlay.load()
+    except OverlayLost as exc:
+        return OwnChangesOpen(missing=exc.lost, damaged=False)
+    except OverlayDamaged:
+        return OwnChangesOpen(missing=0, damaged=True)
+    return OwnChangesOpen(missing=0, damaged=False)
+
+
 def _money() -> HomeMoney:
     spent = purchases_service.spend_summary()
     return HomeMoney(orders=spent["orders"], total={currency: sums["total"] for currency, sums in spent["per_currency"].items()},
@@ -56,7 +63,8 @@ def _money() -> HomeMoney:
 
 
 PARTS: Dict[str, Callable[[], Any]] = {
-    "scans_to_check": _scans_to_check, "openings": _openings, "imports": _imports, "failed_updates": _failed_updates, "money": _money,
+    "scans_to_check": _scans_to_check, "openings": _openings, "imports": _imports, "failed_updates": _failed_updates,
+    "own_changes": _own_changes, "money": _money,
 }
 
 

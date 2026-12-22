@@ -4901,7 +4901,8 @@ export interface paths {
         put?: never;
         /**
          * Read References Again
-         * @description Read all card pictures again, in the background.
+         * @description Read all card pictures as the scanner does and find those it cannot use, in the background (the job
+         *     `scan_pictures`). If that runs already, it goes on.
          */
         post: operations["read_references_again_api_v1_scan_lab_index_post"];
         delete?: never;
@@ -7772,7 +7773,7 @@ export interface components {
             image_id?: number | null;
             /**
              * Language
-             * @description Printed language; used when the set code names none
+             * @description Printed language; used when the set code names none. In a correction it counts before the code; without it the copy keeps its language
              */
             language?: string | null;
             /** Condition */
@@ -11343,9 +11344,14 @@ export interface components {
             currency: string;
             /**
              * Fx Rate
-             * @description EUR for one unit of the currency. Leave it out: the rate of that day is filled in (European Central Bank, or the one entered by hand)
+             * @description EUR for one unit of the currency. null: the rate of that day is filled in (European Central Bank, or the one entered by hand). Left out of a correction, a rate that was typed stays
              */
             fx_rate?: string | number | null;
+            /**
+             * Fx Source
+             * @description "typed": a person entered fx_rate for this entry, so it counts whatever the list says. Without it, a rate that is only sent back follows a changed day or currency, and one like that of the list counts as from there
+             */
+            fx_source?: "typed" | null;
             /**
              * Lines
              * @description At least one. Only an old order that never had items may stay without; it then stays a note that counts nowhere
@@ -12327,7 +12333,7 @@ export interface components {
         HomeStatus: {
             /**
              * Scans To Check
-             * @description Cards of Review without an answer, scanned and imported
+             * @description Cards of Review without an answer, scanned and imported, without the skipped ones
              */
             scans_to_check: number | null;
             /**
@@ -12345,9 +12351,10 @@ export interface components {
              * @description Names of sources whose last update failed
              */
             failed_updates: string[] | null;
+            own_changes: components["schemas"]["OwnChangesOpen"] | null;
             money: components["schemas"]["HomeMoney"] | null;
             /** Failed */
-            failed: ("scans_to_check" | "openings" | "imports" | "failed_updates" | "money")[];
+            failed: ("scans_to_check" | "openings" | "imports" | "failed_updates" | "own_changes" | "money")[];
         };
         /** ImageSyncCancelled */
         ImageSyncCancelled: {
@@ -13350,9 +13357,20 @@ export interface components {
             message: string;
             /**
              * References
-             * @description Card pictures the scanner compares with
+             * @description Card pictures on this computer that the scanner compares with
              */
             references?: number | null;
+            /**
+             * Unusable
+             * @description Cards with a damaged or empty picture, at most 50, from the last time all were read
+             * @default []
+             */
+            unusable: components["schemas"]["LabHit"][];
+            /**
+             * Unusable Pictures
+             * @description All of these pictures. Null: not read since the start of the app
+             */
+            unusable_pictures?: number | null;
             /**
              * Cards
              * @description Cards in the card database
@@ -13367,7 +13385,7 @@ export interface components {
             cards_without_picture: number;
             /**
              * Building
-             * @description They are being read again
+             * @description They are being read again: the job `scan_pictures`
              * @default false
              */
             building: boolean;
@@ -14971,6 +14989,11 @@ export interface components {
              */
             fx_rate?: string | number | null;
             /**
+             * Fx Source
+             * @description "typed": a person entered fx_rate for this order. Without it, a rate that is only sent back as it was shown is not taken for a typed one
+             */
+            fx_source?: "typed" | null;
+            /**
              * Rates
              * @description The same for each currency among the prices, e.g. {"USD": "0.92"}; null: not known. Currencies left out stay as they are
              */
@@ -15085,6 +15108,22 @@ export interface components {
             sets: components["schemas"]["OwnSet"][];
             /** Total */
             total: number;
+        };
+        /**
+         * OwnChangesOpen
+         * @description Whether the file with the own card changes needs a decision; ``/api/v1/db/overlay/migration`` has the details.
+         */
+        OwnChangesOpen: {
+            /**
+             * Missing
+             * @description Own changes that the file lacks and its last good copy has
+             */
+            missing: number;
+            /**
+             * Damaged
+             * @description The file cannot be used at all
+             */
+            damaged: boolean;
         };
         /** OwnSet */
         OwnSet: {
@@ -16512,6 +16551,25 @@ export interface components {
             /** Now */
             now: string | null;
         };
+        /**
+         * RateUseOut
+         * @description Prices in another currency that are converted for the same reason.
+         */
+        RateUseOut: {
+            /** Currency */
+            currency: string;
+            /**
+             * Basis
+             * @enum {string}
+             */
+            basis: "typed" | "day" | "today" | "market";
+            /** Prices */
+            prices: number;
+            /** Eur */
+            eur: string | null;
+            /** Day */
+            day: string | null;
+        };
         /** RatesOut */
         RatesOut: {
             /**
@@ -16642,9 +16700,14 @@ export interface components {
             currency: string;
             /**
              * Fx Rate
-             * @description EUR for one unit of the currency. Leave it out: the rate of that day is filled in (European Central Bank, or the one entered by hand)
+             * @description EUR for one unit of the currency. null: the rate of that day is filled in (European Central Bank, or the one entered by hand). Left out of a correction, a rate that was typed stays
              */
             fx_rate?: string | number | null;
+            /**
+             * Fx Source
+             * @description "typed": a person entered fx_rate for this entry, so it counts whatever the list says. Without it, a rate that is only sent back follows a changed day or currency, and one like that of the list counts as from there
+             */
+            fx_source?: "typed" | null;
             /** Lines */
             lines: components["schemas"]["LineInput"][];
             /** Extras */
@@ -17112,7 +17175,10 @@ export interface components {
             choice_id?: string | null;
             /** Card Id */
             card_id?: number | null;
-            /** Set Code */
+            /**
+             * Set Code
+             * @description Only chooses the printing, never the language: for a German card LOB-EN001 is stored as LOB-DE001, unless language says another one
+             */
             set_code?: string | null;
             /** Rarity */
             rarity?: string | null;
@@ -17120,7 +17186,10 @@ export interface components {
             image_id?: number | null;
             /** Variant Id */
             variant_id?: string | null;
-            /** Language */
+            /**
+             * Language
+             * @description Changes the language of the card, and the letters of its set code. Without it a language that is known stays
+             */
             language?: string | null;
             /** First Edition */
             first_edition?: boolean | null;
@@ -17459,7 +17528,10 @@ export interface components {
             choice_id?: string | null;
             /** Card Id */
             card_id?: number | null;
-            /** Set Code */
+            /**
+             * Set Code
+             * @description Only chooses the printing, never the language: for a German card LOB-EN001 is stored as LOB-DE001, unless language says another one
+             */
             set_code?: string | null;
             /** Rarity */
             rarity?: string | null;
@@ -17467,7 +17539,10 @@ export interface components {
             image_id?: number | null;
             /** Variant Id */
             variant_id?: string | null;
-            /** Language */
+            /**
+             * Language
+             * @description Changes the language of the card, and the letters of its set code. Without it a language that is known stays
+             */
             language?: string | null;
             /** First Edition */
             first_edition?: boolean | null;
@@ -18183,6 +18258,8 @@ export interface components {
             currency: string;
             /** Market Currency */
             market_currency: string;
+            unit_rate: components["schemas"]["RowRateOut"] | null;
+            market_rate: components["schemas"]["RowRateOut"] | null;
             /** Priced Copies */
             priced_copies: number;
             /** Storage Position */
@@ -18199,6 +18276,18 @@ export interface components {
             after_quantity: number | null;
             /** Saved By */
             saved_by: string | null;
+        };
+        /** RowRateOut */
+        RowRateOut: {
+            /** Eur */
+            eur: string;
+            /**
+             * Basis
+             * @enum {string}
+             */
+            basis: "typed" | "day" | "today" | "market";
+            /** Day */
+            day: string | null;
         };
         /** RowSeen */
         RowSeen: {
@@ -18393,6 +18482,11 @@ export interface components {
              * @default 0
              */
             kept_storages: number;
+            /**
+             * Rates
+             * @default []
+             */
+            rates: components["schemas"]["RateUseOut"][];
             /** Lost Prices */
             lost_prices: {
                 [key: string]: number;
@@ -18723,13 +18817,16 @@ export interface components {
             storage?: string | null;
             /** Position */
             position?: string | null;
-            /** Language */
+            /**
+             * Language
+             * @description Changes the language of the card, and the letters of its set code if a printing is sent too. Only this field changes it: the letters in a set_code never do
+             */
             language?: string | null;
             /** First Edition */
             first_edition?: boolean | null;
             /**
              * Printing Id
-             * @description From GET /scan/printings
+             * @description From GET /scan/printings. The card keeps its language, if none is sent: the set code is written in it
              */
             printing_id?: string | null;
             /**
@@ -18744,7 +18841,7 @@ export interface components {
             image_id?: number | null;
             /**
              * Set Code
-             * @description With rarity, instead of printing_id: any set code
+             * @description With rarity, instead of printing_id: any set code. It only chooses the printing: for a German card LOB-EN001 is stored as LOB-DE001, unless language says another one
              */
             set_code?: string | null;
             /** Rarity */
@@ -20545,9 +20642,14 @@ export interface components {
             currency: string;
             /**
              * Fx Rate
-             * @description EUR for one unit of the currency. Leave it out: the rate of that day is filled in (European Central Bank, or the one entered by hand)
+             * @description EUR for one unit of the currency. null: the rate of that day is filled in (European Central Bank, or the one entered by hand). Left out of a correction, a rate that was typed stays
              */
             fx_rate?: string | number | null;
+            /**
+             * Fx Source
+             * @description "typed": a person entered fx_rate for this entry, so it counts whatever the list says. Without it, a rate that is only sent back follows a changed day or currency, and one like that of the list counts as from there
+             */
+            fx_source?: "typed" | null;
             /** Lines */
             lines: components["schemas"]["LineInput"][];
             /** Extras */

@@ -32,8 +32,8 @@ def _files() -> List[str]:
     return collections_in(os.path.join(persistence_module.DATA_DIR, "collections"))
 
 
-def load_preferences() -> Dict[str, Any]:
-    """What is stored; empty if nothing is, or if the file cannot be read. Losing a last choice is no failure."""
+def _stored() -> Optional[Dict[str, Any]]:
+    """None: there is a file, but it cannot be read."""
     try:
         with open(preferences_path(), encoding="utf-8") as file:
             stored = json.load(file)
@@ -41,8 +41,20 @@ def load_preferences() -> Dict[str, Any]:
         return {}
     except (OSError, ValueError) as error:
         logger.warning("The last choices could not be read: %s", error)
-        return {}
-    return stored if isinstance(stored, dict) else {}
+        return None
+    return stored if isinstance(stored, dict) else None
+
+
+def load_preferences() -> Dict[str, Any]:
+    """What is stored; empty if nothing is, or if the file cannot be read. Losing a last choice is no failure."""
+    return _stored() or {}
+
+
+def _to_change() -> Dict[str, Any]:
+    """For whoever writes the file. If it is damaged, nobody knows any more whether the older choices were taken over; they
+    are not taken again."""
+    stored = _stored()
+    return {OLDER: True} if stored is None else stored
 
 
 def open_collection(stored: Dict[str, Any], files: List[str]) -> Optional[str]:
@@ -103,7 +115,7 @@ def collection_renamed(old: str, new: str) -> None:
     if old == new:
         return
     with lock_for(preferences_path()):
-        stored = load_preferences()
+        stored = _to_change()
         now = {"collection": new if stored.get("collection") == old else stored.get("collection"),
                "former_collections": [new if name == old else name for name in _former(stored)]}
         _store(_moved({**stored, **now}, "renamed", old, new))
@@ -114,7 +126,7 @@ def collection_deleted(gone: str, _change: Any = None, into: Optional[str] = Non
     collection: whatever new cards went to without anybody naming a collection has to ask. ``into``: its copies live on
     in this merged one, which is open instead of it."""
     with lock_for(preferences_path()):
-        stored, files = load_preferences(), _files()
+        stored, files = _to_change(), _files()
         into = into if into in files else None
         if open_collection(stored, sorted({*files, gone}, key=collection_order)) == gone:
             now = into or open_collection({**stored, "collection": None}, files)
@@ -125,17 +137,20 @@ def collection_deleted(gone: str, _change: Any = None, into: Optional[str] = Non
 def collection_back(was: str, now: str, _deleted_by: str) -> None:
     """It is open again, if nobody has chosen another one since."""
     with lock_for(preferences_path()):
-        stored = load_preferences()
+        stored = _to_change()
         if stored.get("replaced_collection") == was:
             stored = {**stored, "collection": now, "replaced_collection": None}
         _store(_moved(stored, "back", was, now))
 
 
 def add_older(found: Dict[str, Any]) -> bool:
-    """Take over the choices of the older pages, once. What was chosen here stays, also a choice that was forgotten."""
+    """Take over the choices of the older pages, once. What was chosen here stays, also a choice that was forgotten.
+
+    A file that cannot be read stays too: it held choices, and the older ones must not come back in their place.
+    """
     with lock_for(preferences_path()):
-        stored = load_preferences()
-        if stored.get(OLDER):
+        stored = _stored()
+        if stored is None or stored.get(OLDER):
             return False
         for name, value in found.items():
             if isinstance(value, dict):
@@ -151,7 +166,7 @@ def add_older(found: Dict[str, Any]) -> bool:
 def update_preferences(changes: Dict[str, Any]) -> Dict[str, Any]:
     """Merge ``changes`` one level deep and store the result. ``None`` forgets a choice."""
     with lock_for(preferences_path()):
-        stored = load_preferences()
+        stored = _to_change()
         if changes.get("collection"):
             was = open_collection(stored, _files())
             former = [name for name in dict.fromkeys([was, *_former(stored)]) if name and name != changes["collection"]]
