@@ -79,6 +79,7 @@ The Transaction Manager.
 *   `UpdateScheduler` runs jobs one at a time inside the app's event loop; see `docs/Updates.md`. It must also work in a plain FastAPI process: these modules do not import NiceGUI and use `src.services.offload.io_bound`.
 *   Outside requests go through `SourceClient` (`src/services/sources.py`), which knows the allowed hosts, the pauses, the off switches and the User-Agent. Never imitate a browser.
 *   `data/prices/raw/` cannot be fetched again. Never rewrite or thin it. Cardmarket data never goes into the repository, tests included.
+*   What something is worth comes from `price_book` (`src/services/market_values.py`) and nowhere else; see `docs/Prices.md`. Change `RULE` in `price_rule.py` with every change that can alter a value.
 
 ### 4.2. Scanner Architecture (`src/services/scanner/`)
 An Event-Driven State Machine.

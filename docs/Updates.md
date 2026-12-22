@@ -9,6 +9,9 @@ hand. Old data stays in use whenever a download fails.
 | Exchange rates | European Central Bank, last 90 days | Daily | `data/prices/rates.json` |
 | TCGplayer prices (USD) | TCGCSV, one small file per set | Checked every 6 hours, fetched once a day | `data/prices/raw/tcgplayer/<date>.json.gz` |
 
+| TCGplayer product list | TCGCSV, one small file per set | Weekly | `data/sources/tcgplayer_products.json.gz` |
+| Values of cards and collections | nobody, works with the files above | After every change, at most once an hour, and once on a new day | `data/prices/`, see [Prices.md](Prices.md) |
+
 After a start the app waits one to five minutes and then catches up on everything that is overdue. Prices are
 collected for **all** products, owned or not, so that a card bought later has its history. A Cardmarket day
 that was missed cannot be fetched again: the files only exist for one day.
@@ -29,7 +32,8 @@ that was missed cannot be fetched again: the files only exist for one day.
 - **One process per data folder.** A second app on the same folder waits (`data/sources/updates.lock`, shown as
   `other_process`) and finds the work done. If the first one crashed, the second takes over after three minutes. An app
   that cannot write to the folder for 90 seconds stops its job.
-  `GET /api/v1/updates` still answers then and names the reason in `problem`.
+  `GET /api/v1/updates` still answers then and names the reason in `problem`. One limit: if a network drive stops
+  answering altogether, the app can hang when it is closed and has to be ended by force.
 - **Pages fetched on request** (a deck from YGOPRODeck, ban lists, a price page) use the same honest name. A site that
   refuses it is not asked again for a day, and the app says so.
 - **Currencies are never mixed.** Every file has one currency. Rates are kept by day; for a weekend the last rate
