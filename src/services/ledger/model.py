@@ -75,6 +75,21 @@ class Line(_Record):
     arrived: List[str] = Field(default_factory=list)  # scans recognised as copies of this line
 
 
+class Valuation(_Record):
+    """A price frozen with a pull: what it was worth on opening day, and what that rests on."""
+
+    amount: Optional[int] = Field(None, ge=0)  # base cents; None: no price was known
+    as_of: str  # the day the price was asked for
+    price_date: Optional[str] = None
+    low: Optional[int] = None
+    high: Optional[int] = None
+    sources: List[Dict[str, Any]] = Field(default_factory=list)
+    confidence: Literal["high", "medium", "low", "none"] = "none"
+    rule: str = ""  # version of the rule that combined the sources
+    set_by: Literal["market", "owner"] = "market"
+    notes: List[str] = Field(default_factory=list)
+
+
 class UnitInfo(_Record):
     """One pack that differs from the rule: another number of cards, or closed by the owner."""
 
@@ -95,6 +110,7 @@ class OpenInfo(_Record):
     method: Literal["value", "equal"] = "value"
     unrecorded_cards: Optional[int] = Field(None, ge=0)  # stated by the owner when pack sizes are unknown
     unrecorded_value: Optional[int] = Field(None, ge=0)  # value of one unrecorded card, stated by the owner
+    unit_valuation: Optional[Valuation] = None  # what one loose pack was worth on opening day
     plan: Dict[str, Any] = Field(default_factory=dict)  # product details frozen at opening; opaque here
 
 
@@ -117,6 +133,10 @@ class Transaction(_Record):
     created_at: str = ""
     updated_at: str = ""
 
+    @property
+    def finished_before_opening(self) -> bool:
+        return bool(self.open and self.open.finished_on and self.open.finished_on < self.date)
+
     @field_validator("date")
     @classmethod
     def _date(cls, value: str) -> str:
@@ -124,21 +144,6 @@ class Transaction(_Record):
             return date_type.fromisoformat(value).isoformat()
         except ValueError:
             raise ValueError("date must be YYYY-MM-DD") from None
-
-
-class Valuation(_Record):
-    """A price frozen with a pull: what it was worth on opening day, and what that rests on."""
-
-    amount: Optional[int] = Field(None, ge=0)  # base cents; None: no price was known
-    as_of: str  # the day the price was asked for
-    price_date: Optional[str] = None
-    low: Optional[int] = None
-    high: Optional[int] = None
-    sources: List[Dict[str, Any]] = Field(default_factory=list)
-    confidence: Literal["high", "medium", "low", "none"] = "none"
-    rule: str = ""  # version of the rule that combined the sources
-    set_by: Literal["market", "owner"] = "market"
-    notes: List[str] = Field(default_factory=list)
 
 
 class Pull(_Record):

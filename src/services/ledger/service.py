@@ -16,9 +16,9 @@ import os
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Type, TypeVar, Union
+from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, Tuple, Type, TypeVar, Union
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 
 from src.core.actor_context import get_current_actor
 from src.core.audit import audit
@@ -32,7 +32,15 @@ logger = logging.getLogger(__name__)
 
 LEDGER_PATH = os.path.join("data", "ledger", "journal.jsonl")
 MAX_INLINE_CHANGES = 20
-Amount = Union[str, int, float]
+
+
+def _no_bool(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("an amount must be a number such as 12.34")
+    return value
+
+
+Amount = Annotated[Union[str, int, float], BeforeValidator(_no_bool)]
 # Set by a caller who wants what comes before a damaged line, and says so to whoever reads it.
 allow_incomplete: contextvars.ContextVar[bool] = contextvars.ContextVar("openyugi_ledger_incomplete", default=False)
 Raw = Dict[str, Any]
@@ -72,7 +80,9 @@ class LineInput(_Input):
 
 class ExtraInput(_Input):
     kind: Literal["shipping", "fee", "discount", "other"]
-    amount: Amount = Field(description="Positive: it cost you money. Negative: a discount, or shipping the buyer paid")
+    amount: Amount = Field(description="Positive: it cost you money. Negative: it brought in money, such as shipping the "
+                                       "buyer paid. A discount always lowers the price and a fee always costs you, "
+                                       "whatever sign you send; the answer shows what was stored")
     note: str = ""
 
 
@@ -336,12 +346,17 @@ class LedgerService:
                 if op.id in journal.undone:
                     raise ConflictError("this operation was already undone", op.id)
             for key, value in op.changes.items():
-                if journal.records.get(key) != value:
+                if _content(journal.records.get(key)) != _content(value):
                     later = next(o for o in reversed(journal.operations) if key in o.changes)
                     raise ConflictError(f"{key[0]} {key[1]} was changed again later "
                                         f"({later.summary or later.name}); undo that first", later.id)
             draft.undoes = op.id
-            draft.changes.update(op.before)
+            for key, value in op.before.items():
+                now = journal.records.get(key)
+                if value is not None and now is not None and "revision" in value:
+                    # A number seen once never stands for other content, so an old page is always noticed.
+                    value = {**value, "revision": now["revision"] + 1}
+                draft.changes[key] = value
             return {"id": op.id, "undone": op.summary or op.name}
 
         return self.run("undo", change, summary=lambda r: f"Undo: {r['undone']}", request_id=request_id,
@@ -443,10 +458,22 @@ class LedgerService:
             fx_rate=None if data.fx_rate is None or data.currency == BASE_CURRENCY else parse_rate(data.fx_rate),
             lines=lines, platform=platform, reference=reference, counterparty=data.counterparty.strip(),
             note=data.note, next_line=next_line, created_at=old.created_at if old else "",
-            extras=[Extra(kind=e.kind, note=e.note, amount=parse_amount(e.amount, data.currency, allow_negative=True))
-                    for e in data.extras])
+            extras=[Extra(kind=e.kind, note=e.note, amount=self._extra_amount(e, data)) for e in data.extras])
+        missing = sum(1 for line in lines if line.amount is None)
+        if data.type == "buy" and missing and any(e.amount for e in tx.extras):
+            draft.warnings.append(f"The price of {missing} {'line is' if missing == 1 else 'lines are'} missing, so shipping, "
+                                  "fees and discounts are not spread yet; they stay with the order.")
         self._allocate(draft, tx, data.lines, previous)
         return tx
+
+    @staticmethod
+    def _extra_amount(extra: ExtraInput, data: TransactionInput) -> int:
+        amount = parse_amount(extra.amount, data.currency, allow_negative=True)
+        if extra.kind == "fee":
+            return abs(amount)
+        if extra.kind == "discount":  # you paid less, or a buyer paid you less
+            return abs(amount) if data.type == "sell" else -abs(amount)
+        return amount
 
     @staticmethod
     def _line_amount(line: LineInput, currency: str) -> Optional[int]:
@@ -530,6 +557,10 @@ class LedgerService:
         return sorted((lot for lot in self.book().lots.values()
                        if (kind is None or lot.item.kind == kind) and (key is None or lot.item.key == key)
                        and (not only_open or lot.remaining > 0)), key=lambda l: (l.date, l.seq, l.order))
+
+
+def _content(record: Optional[Raw]) -> Optional[Raw]:
+    return None if record is None else {k: v for k, v in record.items() if k != "revision"}
 
 
 def _describe(data: TransactionInput) -> str:

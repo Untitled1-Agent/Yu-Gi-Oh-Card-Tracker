@@ -7,18 +7,22 @@ a change that does not add up is refused before it is written.
 Cost rules:
 
 * A purchase's extras (shipping, fees, discounts) are spread over its lines by line
-  amount (all lines free: by quantity). Lines with an unknown price get no share.
+  amount (all lines free: by quantity). As long as one line has no price they cannot be
+  spread: the other lines keep their own price, and the extras stay with the order.
 * Sales, openings and losses take copies from the named lots, in the order recorded.
-* Unopened packs taken out of an opened product leave with ``packs / all packs`` of its cost,
-  running or finished. The following rules share out what is left.
-* While an opening is running, recorded cards carry only their part of the cost
-  (recorded / expected cards; pack sizes unknown: packs started / packs); the rest stays
-  with the unopened packs. All of it is provisional.
-* A finished opening first leaves ``unrecorded packs / packs`` of the cost with the packs
-  nobody recorded. The rest is spread over recorded and unrecorded cards of the other
-  packs by opening-day value. A card without a price that day counts with the median
-  value of the priced cards of that opening (lower one of two); if no card has a price,
-  or ``method`` is ``equal``, all cards count the same.
+* An opened product's cost goes first to its two parts, the packs and the fixed contents
+  (promos included): by opening-day value if every fixed card and the loose pack have a
+  price, otherwise (or if ``method`` is ``equal``) by number of cards. With an unknown pack
+  size every pack counts like the fullest one recorded.
+* Inside the packs, each pack has an equal share. Packs taken out unopened leave with it,
+  running or finished; packs that are unopened or were never recorded keep it.
+* While an opening is running, recorded cards carry only their part (recorded / expected
+  cards; pack sizes unknown: packs started / packs); the rest stays with what is not opened
+  yet. All of it is provisional.
+* When it is finished, the share of the recorded packs is spread over their recorded and
+  unrecorded cards by opening-day value, and so is the share of the fixed contents. A card
+  without a price that day counts with the median value of the priced cards of that opening
+  (lower one of two); if no card has a price, or ``method`` is ``equal``, all count the same.
 """
 
 from __future__ import annotations
@@ -202,6 +206,7 @@ class OpeningResult:
     unrecorded_cost: Optional[int]  # with cards missing from recorded packs
     unrecorded_cards: Optional[int]
     taken_cost: Optional[int]  # with packs taken out unopened
+    fixed_cost: Optional[int]  # the part of the fixed contents and promos, recorded or not
     unpriced_cards: int
     low_confidence_cards: int
     by_value: bool  # False: every card carries the same share
@@ -216,13 +221,17 @@ class Book:
     movements: List[Movement] = field(default_factory=list)
     openings: Dict[str, OpeningResult] = field(default_factory=dict)
     expenses: Dict[str, Optional[int]] = field(default_factory=dict)
-    unassigned_extras: int = 0  # shipping of orders where every line price is unknown
+    # Shipping, fees and discounts that wait for a missing price: by order. None: no exchange rate either.
+    not_spread: Dict[str, Optional[int]] = field(default_factory=dict)
 
     def balance(self) -> Dict[str, int]:
         """Where every known cent of cost went. ``difference`` is always 0."""
-        acquired = sum(l.cost + l.refunded for l in self.lots.values() if l.origin != "open" and l.cost is not None)
+        waiting = sum(v for v in self.not_spread.values() if v is not None)
+        acquired = waiting + sum(l.cost + l.refunded for l in self.lots.values()
+                                 if l.origin != "open" and l.cost is not None)
         out = {
             "acquired": acquired,
+            "not_spread": waiting,
             "refunded": sum(l.refunded for l in self.lots.values() if l.cost is not None),
             "in_stock": sum(l.remaining_cost for l in self.lots.values() if l.remaining_cost is not None),
             "sold": sum(m.cost for m in self.movements if m.type == "sell" and m.cost is not None),
@@ -235,20 +244,22 @@ class Book:
 
 
 def _base_amounts(tx: Transaction) -> Tuple[List[Optional[int]], Optional[int]]:
-    """Base cents per line including its share of the extras, and extras no line could take."""
+    """Base cents per line including its share of the extras, and the extras that cannot be spread yet."""
     known = [i for i, line in enumerate(tx.lines) if line.amount is not None]
     sign = -1 if tx.type == "sell" else 1  # fees reduce what a sale brings in
-    extras = sign * sum(extra.amount for extra in tx.extras)
+    extras, waiting = sign * sum(extra.amount for extra in tx.extras), 0
     amounts: List[Optional[int]] = [None] * len(tx.lines)
-    if not known:
-        return amounts, convert(extras, tx.currency, tx.fx_rate)
+    if len(known) < len(tx.lines):
+        extras, waiting = 0, convert(extras, tx.currency, tx.fx_rate) if extras else 0
+        if not known:
+            return amounts, waiting
     weights = [tx.lines[i].amount for i in known]
     if not any(weights):
         weights = [tx.lines[i].quantity for i in known]
     totals = [tx.lines[i].amount + share for i, share in zip(known, split(extras, weights))]
     base_total = convert(sum(totals), tx.currency, tx.fx_rate)
     if base_total is None:
-        return amounts, 0
+        return amounts, waiting
     if tx.currency != BASE_CURRENCY:
         # Net sale lines can be negative (fees above the price); split() wants weights >= 0.
         positive = [max(0, t) for t in totals]
@@ -260,7 +271,7 @@ def _base_amounts(tx: Transaction) -> Tuple[List[Optional[int]], Optional[int]]:
             totals = split(base_total, positive)
     for index, value in zip(known, totals):
         amounts[index] = value
-    return amounts, 0
+    return amounts, waiting
 
 
 def _shape_problems(tx: Transaction) -> List[str]:
@@ -310,6 +321,8 @@ def _shape_problems(tx: Transaction) -> List[str]:
     if tx.type == "buy" and all(l.amount is not None for l in tx.lines):
         if sum(l.amount for l in tx.lines) + sum(e.amount for e in tx.extras) < 0:
             problems.append(f"{where}: discounts are larger than the order")
+    if tx.finished_before_opening:
+        problems.append(f"{where}: it cannot be finished ({tx.open.finished_on}) before it was opened ({tx.date})")
     return problems
 
 
@@ -323,62 +336,95 @@ def typical_value(info: OpenInfo, pulls: Iterable[Pull]) -> Optional[int]:
     return median_low(known) if any(known) and info.method == "value" else None
 
 
-def opening_weights(info: OpenInfo, pulls: List[Pull], missing: int) -> List[int]:
+def opening_weights(info: OpenInfo, pulls: List[Pull], missing: int, typical: Optional[int]) -> List[int]:
     """Weights of each pull plus one last entry for all unrecorded cards together."""
-    typical = typical_value(info, pulls)
+    equal = [1] * len(pulls) + [missing]
     if typical is None:
-        return [1] * len(pulls) + [missing]
+        return equal
     values = [p.valuation.amount if p.valuation else None for p in pulls]
     other = typical if info.unrecorded_value is None else info.unrecorded_value
-    return [typical if v is None else v for v in values] + [missing * other]
+    weights = [typical if v is None else v for v in values] + [missing * other]
+    return weights if any(weights) else equal
 
 
 @dataclass
 class _Shares:
-    cards: List[Optional[int]]  # one per recorded card
-    held: Optional[int] = None  # unopened packs still in the product
-    unrecorded: Optional[int] = None
+    cards: Dict[str, Optional[int]]  # by pull id
+    held: Optional[int] = None  # not opened yet, or never recorded
+    unrecorded: Optional[int] = None  # None: nobody knows how many cards are missing
     packs: List[Optional[int]] = field(default_factory=list)  # one per pack taken out
+    fixed: Optional[int] = None  # the part of the fixed contents and promos
+
+
+def _divide(total: int, mine: int, others: int) -> Tuple[int, int]:
+    """``total`` by two counts; without anything to count it stays with the others."""
+    if not mine + others:
+        return 0, total
+    first, second = split(total, [mine, others])
+    return first, second
 
 
 def _spread(tx: Transaction, cost: Optional[int], cards: List[Pull], progress: Progress) -> _Shares:
     """Share out the cost of one opened product. The parts always add up to ``cost``."""
-    taken = progress.units_taken
+    info, taken = tx.open, progress.units_taken
     if cost is None:
-        return _Shares([None] * len(cards), packs=[None] * taken)
-    info = tx.open
-    whole = (progress.units_total or 0) + taken
-    if not info.finished:
-        packs = 0
-        if taken:
-            packs, cost = split(cost, [taken, whole - taken])
-        out = _Shares([], unrecorded=0, packs=split(packs, [1] * taken))
-        if not cards:
-            out.held = cost
-            return out
-        expected = progress.expected
-        if expected is not None:
-            shared, out.held = split(cost, [len(cards), expected - len(cards)])
-        elif progress.units_total and progress.units_started:
-            shared, out.held = split(cost, [progress.units_started, progress.units_unopened])
+        return _Shares({p.id: None for p in cards}, packs=[None] * taken)
+    fixed, inside = [p for p in cards if p.unit == 0], [p for p in cards if p.unit != 0]
+    unopened, started = progress.units_unopened or 0, progress.units_started
+    sizes = [u.missing for u in progress.units]
+    fixed_missing, missing = progress.fixed.missing, None if None in sizes else sum(sizes)
+    stated = info.unrecorded_cards
+    if info.finished and stated is not None and (fixed_missing is None or missing is None):
+        fixed_missing = min(stated, fixed_missing or 0) if inside else stated
+        missing = stated - fixed_missing
+
+    # First between the fixed contents and the packs ...
+    packs = started + unopened + taken if progress.units_total is not None else max(started, 1)
+    size = progress.unit_size or max([1, *(u.count for u in progress.units)])
+    pack_cards = sum(max(u.count, u.size or size) for u in progress.units) if missing is None else len(inside) + missing
+    counts = [len(fixed) + (fixed_missing or 0), pack_cards + (packs - started) * size]
+    prices = [p.valuation.amount if p.valuation else None for p in fixed]
+    pack_price = info.unit_valuation.amount if info.unit_valuation else None
+    if info.method == "value" and packs and fixed and not fixed_missing and None not in prices and pack_price is not None \
+            and (sum(prices) or pack_price):
+        counts = [sum(prices), pack_price * packs]
+    fixed_part, packs_part = _divide(cost, *counts)
+
+    # ... then inside each of the two.
+    typical = typical_value(info, cards)
+    out = _Shares({}, held=0, unrecorded=0, fixed=fixed_part)
+
+    def give(total: int, group: List[Pull], gone: int = 0) -> None:
+        if not group and not gone:
+            out.held += total
+            return
+        parts = split(total, opening_weights(info, group, gone, typical))
+        out.cards.update(zip((p.id for p in group), parts))
+        out.unrecorded += parts[-1]
+
+    if info.finished:
+        # Taking one of the packs nobody opened out later leaves the cards' cost alone.
+        outside, packs_part = _divide(packs_part, unopened + taken, packs - unopened - taken)
+        taken_part, held = _divide(outside, taken, unopened)
+        out.held += held
+        give(fixed_part, fixed, fixed_missing or 0)
+        give(packs_part, inside, missing or 0)
+        if missing is None or fixed_missing is None:
+            out.unrecorded = None
+    else:
+        taken_part, packs_part = _divide(packs_part, taken, packs - taken)
+        now, later = _divide(fixed_part, len(fixed), fixed_missing or 0)
+        out.held += later
+        give(now, fixed)
+        if not inside:
+            now, later = 0, packs_part
+        elif missing is not None and (not unopened or progress.unit_size):
+            now, later = _divide(packs_part, len(inside), missing + unopened * (progress.unit_size or 0))
         else:
-            shared, out.held = cost, 0
-        out.cards = split(shared, opening_weights(info, cards, 0)[:-1])
-        return out
-    closed = progress.units_unopened or 0  # taking one of these out later leaves the cards' cost alone
-    packs = held = 0
-    if whole and closed + taken:
-        outside, cost = split(cost, [closed + taken, whole - closed - taken])
-        packs, held = split(outside, [taken, closed])
-    out = _Shares([], held, packs=split(packs, [1] * taken))
-    missing = progress.cards_not_recorded
-    if missing is None:
-        missing = info.unrecorded_cards or 0
-    if not cards and not missing:
-        out.held, out.unrecorded = held + cost, 0
-        return out
-    parts = split(cost, opening_weights(info, cards, missing))
-    out.cards, out.unrecorded = parts[:-1], parts[-1]
+            now, later = _divide(packs_part, started, unopened)
+        out.held += later
+        give(now, inside)
+    out.packs = split(taken_part, [1] * taken)
     return out
 
 
@@ -394,11 +440,11 @@ def build_book(transactions: Mapping[str, Transaction], pulls: Mapping[str, Pull
     book = Book()
     amounts: Dict[str, List[Optional[int]]] = {}
     for tx in txs:
-        amounts[tx.id], unassigned = _base_amounts(tx)
+        amounts[tx.id], waiting = _base_amounts(tx)
         if tx.type == "expense":
             book.expenses[tx.id] = None if None in amounts[tx.id] else sum(amounts[tx.id])
-        if tx.type == "buy":
-            book.unassigned_extras += unassigned or 0
+        if tx.type == "buy" and waiting != 0:
+            book.not_spread[tx.id] = waiting
         for order, line in enumerate(tx.lines):
             if tx.type == "buy" or line.reason in ADJUST_IN:
                 cost = amounts[tx.id][order]
@@ -440,6 +486,10 @@ def build_book(transactions: Mapping[str, Transaction], pulls: Mapping[str, Pull
                 if line.item and not line.item.same_item(lot.item):
                     problems.append(f"{label}: {source.lot} is a different item ({lot.item.label or lot.item.key})")
                 if source.quantity == 0:
+                    if lot.origin == "open" and lot.id in pulls and (lot.item.kind == "card" or pulls[lot.id].whole_unit):
+                        problems.append(f"{label}: its cost is only a share of the opened product; record the refund on "
+                                        f"the product ({transactions[lot.transaction_id].lines[0].sources[0].lot})")
+                        continue
                     amount = amounts[tx.id][order]
                     if amount is None:
                         problems.append(f"{label}: enter the exchange rate of the refund first")
@@ -497,7 +547,7 @@ def build_book(transactions: Mapping[str, Transaction], pulls: Mapping[str, Pull
             provisional = lot.provisional or not tx.open.finished
             estimate = typical_value(tx.open, cards)
             unpriced = {p.id for p in cards if p.valuation is None or p.valuation.amount is None}
-            for pull, part in zip(cards + packs, shares.cards + shares.packs):
+            for pull, part in zip(cards + packs, [shares.cards[p.id] for p in cards] + shares.packs):
                 pulled = book.lots[pull.id]
                 pulled.cost = part
                 pulled.provisional = lot.provisional if pull.whole_unit else provisional
@@ -507,9 +557,9 @@ def build_book(transactions: Mapping[str, Transaction], pulls: Mapping[str, Pull
             missing = progress.cards_not_recorded
             assumed = unpriced or (tx.open.finished and missing and tx.open.unrecorded_value is None)
             book.openings[tx.id] = OpeningResult(
-                tx.id, lot.id, cost, None if cost is None else sum(shares.cards), shares.held, shares.unrecorded,
+                tx.id, lot.id, cost, None if cost is None else sum(shares.cards.values()), shares.held, shares.unrecorded,
                 tx.open.unrecorded_cards if missing is None else missing,
-                None if cost is None else sum(shares.packs), len(unpriced),
+                None if cost is None else sum(shares.packs), shares.fixed, len(unpriced),
                 sum(1 for p in cards if p.valuation is not None and p.valuation.confidence == "low"),
                 estimate is not None, estimate if assumed else None, provisional, progress)
         if len(later) == len(waiting):

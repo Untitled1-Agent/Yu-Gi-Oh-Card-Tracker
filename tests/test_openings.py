@@ -2,6 +2,7 @@
 
 import pytest
 
+from src.services.ledger.book import LedgerError
 from src.services.ledger.model import Transaction
 from src.services.ledger.service import ConflictError, LedgerService, NotFoundError
 from src.services.price_history import PriceHistoryStore
@@ -488,6 +489,122 @@ def test_cost_while_running_and_after_finishing_early(world):
     view = world.view(opening)
     # Median of 5.00 and 1.00 is the lower one: 500 : 100 : 2 x 100 over 4.00.
     assert list(view.costs.values()) == [250, 50] and view.result.unrecorded_cost == 100
+
+
+def tin(world, total="20.00", **more):
+    """A tin with 3 packs of 9 cards and a promo that is worth 20.00."""
+    world.prices.cents["1001"] = 2000
+    return world.running_box(**{**dict(name="Test Tin", type="tin", packs=3, cards=9, total=total,
+                                       fixed_cards=[FixedCard(item=card(1, "TPR").item())]), **more})
+
+
+def test_a_promo_and_the_packs_share_the_cost_by_number_of_cards(world):
+    # No price for a loose pack: 1 promo and 27 cards. 20.00 / 28 = 0.71, the packs keep 19.29.
+    opening = tin(world)
+    world.assign(card(1, "TPR"))
+    result = world.view(opening).result
+    assert (result.recorded_cost, result.unopened_cost, result.fixed_cost) == (71, 1929, 71)
+    world.openings.finish(opening, accept_unrecorded=True)
+    result = world.view(opening).result
+    assert (result.recorded_cost, result.unopened_cost, result.unrecorded_cost) == (71, 1929, 0)
+
+
+def test_a_promo_and_the_packs_share_the_cost_by_value_if_both_have_a_price(world):
+    # Promo 20.00, three packs of 4.00 = 12.00: the promo carries 20 / 32 of 20.00 = 12.50, each pack 2.50.
+    pack = world.product(name="Test Pack", type="booster_pack", packs=1, cards=9)
+    world.prices.cents = {pack: 400, "1002": 100, "1003": 300}
+    opening = tin(world)
+    world.assign(card(1, "TPR"))
+    view = world.view(opening)
+    assert (view.result.recorded_cost, view.result.unopened_cost) == (1250, 750)
+    world.assign(card(2), card(3))  # 2 of 27 cards: 7.50 * 2 / 27 = 0.56, spread 1 : 3
+    assert sorted(world.view(opening).costs.values()) == [14, 42, 1250]
+    world.openings.take_packs(opening, 2)
+    world.openings.finish(opening, accept_unrecorded=True)
+    result = world.view(opening).result
+    assert (result.fixed_cost, result.taken_cost, result.recorded_cost + result.unrecorded_cost) == (1250, 500, 1500)
+    # The owner knows the pack was worth 20.00: 20 to 60, so the promo carries 5.00.
+    world.openings.change(opening, OpeningChange(pack_value="20.00"))
+    assert world.view(opening).result.fixed_cost == 500
+    # "Every card counts the same" means just that.
+    world.openings.change(opening, OpeningChange(method="equal"))
+    assert world.view(opening).result.fixed_cost == 71
+
+
+def test_a_promo_does_not_carry_everything_when_the_pack_size_is_unknown(world):
+    promo = [FixedCard(item=card(1, "TPR").item())]
+    product_id = world.product(name="Test Tin", type="tin", packs=3, cards=None, fixed_cards=promo)
+    world.stock(product_id, total="20.00")
+    opening = world.start(product_id, allow_unknown=True)
+    world.assign(card(1, "TPR"))
+    assert world.view(opening).result.recorded_cost == 500  # each pack counts at least like one card
+    world.assign(*[card(n) for n in range(2, 7)])  # the fullest pack has 5 cards: 1 to 15
+    result = world.view(opening).result
+    assert (result.fixed_cost, result.unopened_cost) == (125, 1250)
+
+
+def test_unknown_missing_cards_are_never_counted_as_none(world):
+    # 20.00 for 2 packs of unknown size; 2 cards of the first pack recorded.
+    product_id = world.product(packs=2, cards=None)
+    world.stock(product_id, total="20.00")
+    opening = world.start(product_id, allow_unknown=True)
+    world.assign(card(1), card(2))
+    with pytest.raises(IncompleteOpening, match="unknown number of cards"):
+        world.openings.finish(opening, FinishOpening(packs_left="not_scanned"))
+    done = world.openings.finish(opening, accept_unrecorded=True)
+    result = world.view(opening).result
+    assert "Nobody knows" in done.warnings[0]
+    assert (result.recorded_cost, result.unopened_cost, result.unrecorded_cost, result.unrecorded_cards) == (1000, 1000, None, None)
+    assert world.ledger.book().balance()["difference"] == 0
+    world.openings.reopen(opening)
+    done = world.openings.finish(opening, FinishOpening(packs_left="not_scanned", missing_cards=3, accept_missing_cards=True))
+    result = world.view(opening).result
+    assert not done.warnings and (result.recorded_cost, result.unrecorded_cost, result.unrecorded_cards) == (400, 600, 3)
+
+
+def test_a_refund_belongs_to_the_product_not_to_a_card_from_it(world):
+    opening = world.running_box()
+    world.assign(card(1))
+    pull, lot = world.view(opening).pulls[0], world.view(opening).result.lot
+
+    def refund(item, source):
+        world.ledger.record(tx("adjust", {"item": item, "quantity": 0, "amount": "3.00", "reason": "refund",
+                                          "sources": [{"lot": source, "quantity": 0}]}))
+
+    with pytest.raises(LedgerError, match=f"record the refund on the product .{lot}"):
+        refund(pull.item, pull.id)
+    refund(world.view(opening).transaction.lines[0].item, lot)
+    assert world.view(opening).result.cost == 900
+    world.prices.cents = {"1002": 100000}
+    assert world.assign(card(2))[0].status == "assigned"
+
+
+def test_correcting_a_misread_card_corrects_its_sale(world):
+    opening = world.running_box(packs=1, cards=3)
+    world.assign(card(1), card(1), card(2))
+    world.openings.finish(opening)
+    sale = world.ledger.record(tx("sell", {"item": card(1).item(), "quantity": 2, "amount": "9.01"}, date="2026-12-20"),
+                               ).result["id"]
+    wrong = world.ledger.get(sale).lines[0].sources[0].lot
+    changed = world.openings.correct_card(wrong, card=card(7))
+    assert "sale of 2026-12-20 was corrected" in changed.warnings[0]
+    rows = [(l.item.info["set_code"], l.quantity, l.amount, l.sources[0].lot) for l in world.ledger.get(sale).lines]
+    assert rows[1] == ("TDE-EN007", 1, 451, wrong) and rows[0][:3] == ("TDE-EN001", 1, 450)
+    assert sum(m.proceeds for m in world.ledger.book().movements) == 901
+    world.openings.correct_card(wrong, card=card(8))  # now a line of its own
+    assert [l.item.info["set_code"] for l in world.ledger.get(sale).lines] == ["TDE-EN001", "TDE-EN008"]
+    world.ledger.undo()
+    world.ledger.undo()
+    assert [l.quantity for l in world.ledger.get(sale).lines] == [2]
+
+
+def test_no_finish_before_the_opening_day(world):
+    opening = world.running_box()
+    with pytest.raises(ConflictError, match="began on 2026-12-05"):
+        world.openings.finish(opening, accept_unrecorded=True, date="2026-12-04")
+    world.openings.finish(opening, accept_unrecorded=True, date="2026-12-06")
+    with pytest.raises(ConflictError, match="finished on 2026-12-06"):
+        world.openings.change(opening, OpeningChange(date="2026-12-07"))
 
 
 def test_cards_without_a_price_count_with_the_median(world):

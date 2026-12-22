@@ -10,7 +10,7 @@ from src.core.audit import audit
 from src.services.ledger.book import LedgerError
 from src.services.ledger.journal import JournalError
 from src.services.ledger.model import Transaction
-from src.services.ledger.money import MoneyError, convert, format_amount, parse_amount, portion, split
+from src.services.ledger.money import MoneyError, convert, format_amount, parse_amount, parse_rate, portion, split
 from src.services.ledger.service import ConflictError, LedgerService, NotFoundError
 from src.services.sealed.openings import FinishOpening, IncompleteOpening, OpeningChange
 from tests.ledger_helpers import card, line, thing, tx, world  # noqa: F401
@@ -22,9 +22,21 @@ def test_amounts_are_exact_or_refused():
     assert parse_amount("12.34") == 1234 and parse_amount(0.1) == 10 and parse_amount(19.99) == 1999
     assert parse_amount("500", "JPY") == 500 and format_amount(500, "JPY") == "500"
     assert format_amount(-5) == "-0.05" and format_amount(None) is None
-    for bad in ("0.005", "abc", "nan", "-1", True):
+    assert parse_amount("1000") == parse_amount("1000.0") == parse_amount(1000) == 100000 and parse_amount("7.00", "JPY") == 7
+    for bad in ("0.005", "abc", "nan", "-1", True, "", ".5", "5.", "+5", "1_000", "1e3", "1e200000", 1e30, "9" * 13,
+                "\u0661", "\uff11\uff12", "\ud800", "1" + "0" * 100000):
         with pytest.raises(MoneyError):
             parse_amount(bad)
+    for unclear in ("1.000", "12.340", "0.005"):
+        with pytest.raises(MoneyError, match="two ways"):
+            parse_amount(unclear)
+    for foreign in ("1,50", "1.234,50", "1,234.50", "1 000"):
+        with pytest.raises(MoneyError, match="after a dot"):
+            parse_amount(foreign)
+    assert parse_rate("0.9123") == "0.9123" and parse_rate(1.1) == "1.1"
+    for bad in ("0", "-1", "1e5", True, "1e999999999", "0." + "1" * 50):
+        with pytest.raises(MoneyError):
+            parse_rate(bad)
 
 
 def test_split_follows_the_stated_rounding_rule():
@@ -68,7 +80,7 @@ def test_shipping_is_spread_by_value_and_sales_take_the_oldest_copies(world):
     assert [(m.quantity, m.proceeds, m.cost) for m in moves] == [(2, 1800, 1100), (1, 900, 800)]
     assert sum(m.result for m in moves) == 800
     assert world.ledger.book().balance() == {
-        "acquired": 2450, "refunded": 0, "in_stock": 550, "sold": 1900, "lost": 0, "unopened_packs": 0,
+        "acquired": 2450, "not_spread": 0, "refunded": 0, "in_stock": 550, "sold": 1900, "lost": 0, "unopened_packs": 0,
         "unrecorded_cards": 0, "difference": 0}
 
 
@@ -90,11 +102,69 @@ def test_unknown_cost_is_never_free(world):
     assert "cost is unknown" in result.warnings[0]
     [move] = world.ledger.book().movements
     assert (move.lot, move.cost, move.proceeds, move.result) == (None, None, 700, None)
-    # A purchase without a price is a lot with unknown cost; the priced line carries the shipping.
-    order = world.ledger.record(tx("buy", line("x", 1), line("y", 1, "2.00"),
-                                   extras=[{"kind": "shipping", "amount": "1.00"}])).result["id"]
+
+
+def test_extras_wait_until_every_line_has_a_price(world):
+    # 2.00 and an unknown price, 1.00 shipping, 5.00 discount: nothing can be spread, nothing goes below zero.
+    extras = [{"kind": "shipping", "amount": "1.00"}, {"kind": "discount", "amount": "5.00"}]
+    order = world.ledger.record(tx("buy", line("x", 1), line("y", 1, "2.00"), extras=extras))
+    assert "price of 1 line is missing" in order.warnings[0]
+    order_id, book = order.result["id"], world.ledger.book()
+    assert book.lots[f"{order_id}:1"].cost is None and book.lots[f"{order_id}:2"].cost == 200
+    assert book.not_spread == {order_id: -400}
+    assert (book.balance()["acquired"], book.balance()["not_spread"], book.balance()["difference"]) == (-200, -400, 0)
+    # Orders without any price, one of them without an exchange rate: counted, never taken for zero.
+    lost = world.ledger.record(tx("buy", line("z", 1), currency="USD", extras=extras[:1])).result["id"]
+    world.ledger.record(tx("buy", line("z", 1), currency="USD"))  # nothing waits here
+    assert world.ledger.book().not_spread == {order_id: -400, lost: None}
+    # The price arrives: 8.00 + 2.00 + 1.00 - 5.00 = 6.00, spread 8 : 2.
+    done = world.ledger.update(order_id, tx("buy", line("x", 1, "8.00", id="1"), line("y", 1, "2.00", id="2"), extras=extras))
     book = world.ledger.book()
-    assert book.lots[f"{order}:1"].cost is None and book.lots[f"{order}:2"].cost == 300
+    assert not done.warnings and list(book.not_spread) == [lost]
+    assert [book.lots[f"{order_id}:{n}"].cost for n in (1, 2)] == [480, 120]
+
+
+def test_a_discount_lowers_and_a_fee_costs_whatever_sign_is_sent(world):
+    for sign in ("", "-"):
+        extras = [{"kind": "discount", "amount": f"{sign}2.00"}]
+        bought = world.ledger.record(tx("buy", line("a", 1, "10.00"), extras=extras)).result["id"]
+        assert world.ledger.get(bought).extras[0].amount == -200
+        assert world.ledger.book().lots[f"{bought}:1"].cost == 800
+        extras.append({"kind": "fee", "amount": f"{sign}1.00"})
+        world.ledger.record(tx("sell", line("a", 1, "10.00"), date="2026-12-20", extras=extras))
+        assert world.ledger.book().movements[-1].proceeds == 700
+
+
+def test_extras_belong_to_purchases_and_sales_only(world):
+    with pytest.raises(LedgerError, match="belong to a purchase or sale"):
+        world.ledger.record(tx("adjust", line("a", 1, "1.00", reason="found"), extras=[{"kind": "fee", "amount": "1"}]))
+
+
+def test_a_foreign_sale_with_fees_above_its_price(world):
+    # 1.00 and 9.00 USD at 0.9, fee 10.03: shares 1.00 and 9.03 -> net 0.00 and -0.03 USD, together -0.03 EUR.
+    world.ledger.record(tx("buy", line("a", 1, "1.00"), line("b", 1, "2.00")))
+    world.ledger.record(tx("sell", line("a", 1, "1.00"), line("b", 1, "9.00"), date="2026-12-20", currency="USD",
+                           fx_rate="0.9", extras=[{"kind": "fee", "amount": "10.03"}]))
+    moves = world.ledger.book().movements
+    assert sum(m.proceeds for m in moves) == -3 and sum(m.result for m in moves) == -303
+
+
+def test_an_old_page_is_noticed_after_an_undo(world):
+    order = world.ledger.record(tx("buy", line("a", 1, "1.00"))).result["id"]
+
+    def save(amount, revision):
+        return world.ledger.update(order, tx("buy", line("a", 1, amount, id="1")), revision=revision)
+
+    save("2.00", 1)
+    world.ledger.undo()
+    save("3.00", world.ledger.get(order).revision)
+    for stale in (1, 2, 3):
+        with pytest.raises(ConflictError, match="changed meanwhile"):
+            save("2.50", stale)
+    assert world.ledger.lots()[0].cost == 300
+    world.ledger.undo()
+    world.ledger.undo()  # the numbers do not stand in the way of undoing further
+    assert world.ledger.list() == []
 
 
 def test_sales_do_not_use_later_purchases_or_other_conditions(world):
@@ -276,7 +346,7 @@ def _check(world):
                 went[row.item.key] += 1
             else:
                 went[row.item.key] += sum(s.quantity for s in row.sources)
-        if entry.type == "buy" and any(r.amount is not None for r in entry.lines):
+        if entry.type == "buy":
             paid += sum(e.amount for e in entry.extras)
     assert book.balance()["acquired"] == paid
     for view in world.openings.views():

@@ -80,7 +80,10 @@ def api(world, tmp_path, monkeypatch):  # noqa: F811
         headers = {"Authorization": f"Bearer {secrets[scope]}"} if scope else {}
         if key:
             headers["Idempotency-Key"] = key
-        return client.request(method, f"/api/v1{path}", json=body, headers=headers, params=params)
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        return client.request(method, f"/api/v1{path}", content=None if body is None else json.dumps(body), headers=headers,
+                              params=params)
 
     yield send
     client.close()
@@ -316,3 +319,28 @@ def test_a_damaged_ledger_answers_clearly_and_can_be_repaired_over_http(api, wor
     assert api("POST", "/ledger/repair", {"token": "old"}, scope="admin").status_code == 409
     assert ok(api("POST", "/ledger/repair", {"token": shown["token"]}, scope="admin"))["entries"] == 3
     assert ok(api("GET", "/ledger/transactions", scope="read"))["transactions"][2]["date"] == "2026-12-01"
+
+
+def test_wrong_amounts_and_broken_characters_get_a_clear_answer(api, world):  # noqa: F811
+    def buy(**row):
+        return {"type": "buy", "date": "2026-12-01", "lines": [{"item": dump(thing("a")), "quantity": 1, **row}]}
+
+    for amount in ("1e999999999", "1e200000", "1.000", "1,50", "9" * 5000):
+        answer = api("POST", "/ledger/transactions", buy(amount=amount))
+        assert answer.status_code == 422 and len(answer.text) < 400, amount
+    assert api("POST", "/ledger/transactions", buy(amount=True)).status_code == 422
+    assert api("POST", "/ledger/transactions", {**buy(amount="1"), "note": "\ud800"}).status_code == 422
+    assert api("POST", "/ledger/transactions", {**buy(amount="1"), "fx_rate": "1e999999999", "currency": "USD"}).status_code == 422
+    assert api("POST", "/ledger/transactions", buy(amount="1", link={"note": "\ud800"})).status_code == 422
+    assert world.ledger.list() == []
+
+
+def test_waiting_extras_are_visible_over_http(api):
+    made = ok(api("POST", "/ledger/transactions", {"type": "buy", "date": "2026-12-01", "lines": [
+        {"item": dump(thing("a")), "quantity": 1}, {"item": dump(thing("b")), "quantity": 1, "amount": "2.00"}],
+        "extras": [{"kind": "discount", "amount": "5.00"}]}), 201)
+    order = made["transaction"]
+    assert (order["extras"][0]["amount"], order["extras_not_spread"], order["lines_without_price"]) == ("-5.00", True, 1)
+    assert made["warnings"] and order["total"] is None
+    found = ok(api("GET", "/ledger/balance", scope="read"))
+    assert (found["not_spread"], found["not_spread_unknown"], found["acquired"], found["difference"]) == ("-5.00", 0, "-3.00", "0.00")

@@ -2,7 +2,8 @@
 
 Rounding rule (the only one):
 
-* Amounts are entered in whole minor units; an amount with more decimals is refused.
+* Amounts are entered in whole minor units, as plain decimal text ("1234.50"). What could be
+  read in two ways ("1.000", "1,50") is refused; importers convert their own format first.
 * Dividing an amount uses the largest-remainder method: every part gets its share
   rounded down to a whole cent, and the cents left over go one by one to the parts with
   the largest remainders (equal remainders: the earlier part first). The parts
@@ -15,11 +16,14 @@ Rounding rule (the only one):
 
 from __future__ import annotations
 
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+import re
+from decimal import ROUND_HALF_UP, Decimal
 from typing import List, Optional, Sequence, Union
 
 BASE_CURRENCY = "EUR"
 MAX_MINOR = 10 ** 12
+_AMOUNT = re.compile(r"(-?)([0-9]{1,12})(?:\.([0-9]{1,10}))?")
+_RATE = re.compile(r"[0-9]{1,7}(?:\.[0-9]{1,12})?")
 _NO_MINOR_UNIT = frozenset({"JPY", "KRW"})
 
 AmountInput = Union[str, int, float, Decimal]
@@ -34,24 +38,28 @@ def exponent(currency: str) -> int:
 
 
 def parse_amount(value: AmountInput, currency: str = BASE_CURRENCY, *, allow_negative: bool = False) -> int:
-    """``"12.34"`` -> ``1234``. Refuses fractions of a cent instead of rounding them away."""
+    """``"12.34"`` -> ``1234``. Refuses fractions of a cent, and anything that is not plainly one number."""
     if isinstance(value, bool):
-        raise MoneyError("amount must be a number")
-    try:
-        amount = Decimal(str(value).strip())
-    except InvalidOperation:
-        raise MoneyError(f"{value!r} is not an amount such as 12.34") from None
-    if not amount.is_finite():
-        raise MoneyError("amount must be a finite number")
-    scaled = amount.scaleb(exponent(currency))
-    minor = int(scaled)
-    if scaled != minor:
-        raise MoneyError(f"{value} has fractions of the smallest {currency} unit; enter the exact line total")
-    if minor < 0 and not allow_negative:
+        raise MoneyError("an amount must be a number such as 12.34")
+    text = str(value).strip(" ")
+    shown = repr(text if len(text) <= 40 else text[:40] + "...")
+    found = _AMOUNT.fullmatch(text)
+    if found is None:
+        hint = "; write the decimals after a dot and leave out other separators" if re.search(r"[0-9][.,' ][0-9]", text) else ""
+        raise MoneyError(f"{shown} is not an amount such as 1234.50{hint}")
+    sign, whole, decimals = found.groups()
+    digits = exponent(currency)
+    if decimals is not None and len(decimals) == 3:
+        raise MoneyError(f"{shown} can be read in two ways; write {whole}{decimals} or {whole}"
+                         + (f".{decimals[:digits]}" if digits else ""))
+    if decimals is not None and decimals[digits:].strip("0"):
+        raise MoneyError(f"{shown} has fractions of the smallest {currency} unit; enter the exact line total")
+    minor = int(whole + (decimals or "")[:digits].ljust(digits, "0"))
+    if sign and minor and not allow_negative:
         raise MoneyError("amount must not be negative")
-    if abs(minor) > MAX_MINOR:
+    if minor > MAX_MINOR:
         raise MoneyError("amount is too large")
-    return minor
+    return -minor if sign else minor
 
 
 def format_amount(minor: Optional[int], currency: str = BASE_CURRENCY) -> Optional[str]:
@@ -64,11 +72,11 @@ def format_amount(minor: Optional[int], currency: str = BASE_CURRENCY) -> Option
 
 def parse_rate(value: AmountInput) -> str:
     """Validate an exchange rate (base units per one unit of the currency), kept as text."""
-    try:
-        rate = Decimal(str(value).strip())
-    except InvalidOperation:
-        raise MoneyError(f"{value!r} is not an exchange rate") from None
-    if not rate.is_finite() or rate <= 0 or rate > 1_000_000:
+    text = str(value).strip(" ")
+    if isinstance(value, bool) or _RATE.fullmatch(text) is None:
+        raise MoneyError(f"{text[:40]!r} is not an exchange rate such as 0.9123")
+    rate = Decimal(text)
+    if rate <= 0 or rate > 1_000_000:
         raise MoneyError("exchange rate must be a positive number")
     return format(rate, "f")
 

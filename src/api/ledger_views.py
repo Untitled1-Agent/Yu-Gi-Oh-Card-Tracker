@@ -117,6 +117,8 @@ class TransactionOut(BaseModel):
     lines: List[LineOut]
     extras: List[ExtraOut]
     total: Optional[str]
+    lines_without_price: int
+    extras_not_spread: bool  # shipping, fees and discounts wait until every line has a price
     platform: str
     reference: Optional[str]
     counterparty: str
@@ -142,6 +144,8 @@ class TransactionOut(BaseModel):
         return cls(id=tx.id, revision=tx.revision, type=tx.type, date=tx.date, currency=tx.currency,
                    fx_rate=tx.fx_rate, lines=lines,
                    extras=[ExtraOut(kind=e.kind, amount=money(e.amount), note=e.note) for e in tx.extras],
+                   lines_without_price=amounts.count(None),
+                   extras_not_spread=tx.type == "buy" and None in amounts and bool(extras),
                    total=None if None in amounts else money(sum(amounts) + extras), platform=tx.platform,
                    reference=tx.reference, counterparty=tx.counterparty, note=tx.note, created_at=tx.created_at,
                    updated_at=tx.updated_at)
@@ -176,6 +180,7 @@ class BalanceOut(BaseModel):
 
     currency: str = BASE_CURRENCY
     acquired: str
+    not_spread: str  # shipping, fees and discounts of orders in which a price is missing
     refunded: str
     in_stock: str
     sold: str
@@ -184,6 +189,7 @@ class BalanceOut(BaseModel):
     unrecorded_cards: str
     difference: str
     unknown_cost_copies: int  # copies still owned whose cost is unknown
+    not_spread_unknown: int  # orders whose waiting shipping, fees and discounts have no exchange rate either
 
 
 class LedgerStatus(BaseModel):
@@ -321,6 +327,8 @@ class OpeningCostOut(BaseModel):
     currency: str = BASE_CURRENCY
     total: Optional[str]
     recorded_cards: Optional[str]
+    fixed_contents: Optional[str]  # the part of the fixed contents and promos (within the other figures)
+    pack_value: Optional[PriceOut]  # a loose pack on opening day; decides the part of the packs, if known
     unopened_packs: Optional[str]
     not_recorded_cards: Optional[str]
     taken_packs: Optional[str]
@@ -351,7 +359,8 @@ class OpeningResultOut(BaseModel):
             whole = result.cost - (result.taken_cost or 0)
             to_cover = max(0, whole - pulled)
             total = progress.units_total
-            opened = whole if not total else portion(whole, total, 0, progress.units_started)
+            fixed = result.fixed_cost or 0
+            opened = whole if not total else fixed + portion(whole - fixed, total, 0, progress.units_started)
         return cls(pulled_value=eur(pulled), opened_packs_cost=eur(opened), to_cover=eur(to_cover),
                    difference=None if opened is None else eur(pulled - opened),
                    uncertain_cards=result.unpriced_cards + result.low_confidence_cards)
@@ -423,6 +432,7 @@ def opening_out(view: OpeningView, detail: bool = False) -> OpeningOut:
                            not_recorded=result.unrecorded_cards),
         fixed=None if info.fixed_total == 0 and not progress.fixed.count else PackOut.of(progress.fixed),
         cost=OpeningCostOut(total=eur(result.cost), recorded_cards=eur(result.recorded_cost),
+                            fixed_contents=eur(result.fixed_cost), pack_value=PriceOut.of(info.unit_valuation),
                             unopened_packs=eur(result.unopened_cost), not_recorded_cards=eur(result.unrecorded_cost),
                             taken_packs=eur(result.taken_cost), provisional=result.provisional, method=info.method,
                             shared_by="value" if result.by_value else "equal", estimated_value=eur(result.estimate),

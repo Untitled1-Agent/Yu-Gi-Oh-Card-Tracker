@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import Dict, List, Literal, Optional
 
-from fastapi import Depends, Query
+from fastapi import Query
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.api.common import ADMIN, make_router
-from src.api.ledger_common import IdempotencyKey, call, change_fields, incomplete_reads
+from src.api.common import ADMIN
+from src.api.ledger_common import IdempotencyKey, call, change_fields, ledger_router
 from src.api.ledger_views import (
     BalanceOut, LedgerStatus, LotList, LotOut, OperationList, OperationOut, RemovedOut, RepairLineOut, RepairOut, TransactionChange, TransactionList,
     TransactionOut, UndoOut, eur,
@@ -17,8 +17,7 @@ from src.services.ledger import repair
 from src.services.ledger import service as ledger
 from src.services.ledger.service import TransactionInput
 
-router = make_router("ledger")
-router.dependencies.append(Depends(incomplete_reads))
+router = ledger_router("ledger")
 TransactionKind = Literal["buy", "sell", "open", "expense", "adjust"]
 
 
@@ -145,7 +144,8 @@ async def balance() -> BalanceOut:
     """Check that every known cent of cost is accounted for."""
     book = await call(ledger.ledger_service.book)
     return BalanceOut(**{name: eur(value) for name, value in book.balance().items()},
-                      unknown_cost_copies=sum(lot.remaining for lot in book.lots.values() if lot.cost is None))
+                      unknown_cost_copies=sum(lot.remaining for lot in book.lots.values() if lot.cost is None),
+                      not_spread_unknown=sum(1 for value in book.not_spread.values() if value is None))
 
 
 @router.get("/ledger/operations", response_model=OperationList)

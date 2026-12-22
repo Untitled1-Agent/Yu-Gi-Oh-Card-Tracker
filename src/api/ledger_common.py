@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Callable, TypeVar
 
-from fastapi import Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 
+from src.api.common import make_router
 from src.services.ledger import service as ledger
 from src.services.ledger.book import LedgerError
 from src.services.ledger.journal import JournalError, JournalFault
@@ -18,6 +21,29 @@ T = TypeVar("T")
 
 IdempotencyKey = Header(None, alias="Idempotency-Key", max_length=200,
                         description="Send the same key again to repeat a request safely")
+
+
+class LedgerRoute(APIRoute):
+    """The answer to a wrong request repeats its values; broken characters in them must not break the answer."""
+
+    def get_route_handler(self) -> Callable[[Request], Any]:
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                raise RequestValidationError(_printable(exc.errors())) from None
+
+        return handle
+
+
+def _printable(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {_printable(k): _printable(v) for k, v in value.items()}
+    return [_printable(v) for v in value] if isinstance(value, (list, tuple)) else value
 
 
 def _error(status: int, code: str, message: str, **more: Any) -> HTTPException:
@@ -44,7 +70,7 @@ async def call(func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         raise _error(503, "ledger_unavailable", str(exc)) from None
     except RepairRefused as exc:
         raise _error(409, "repair_refused", str(exc)) from None
-    except ValueError as exc:
+    except (ValueError, ArithmeticError) as exc:
         raise _error(422, "invalid", str(exc)) from None
 
 
@@ -58,6 +84,13 @@ async def incomplete_reads(request: Request, response: Response, allow_incomplet
     fault = await call(ledger.ledger_service.fault)
     if fault is not None:
         response.headers["X-Ledger-Incomplete"] = f"line {fault.line}"
+
+
+def ledger_router(tag: str) -> APIRouter:
+    router = make_router(tag)
+    router.route_class = LedgerRoute
+    router.dependencies.append(Depends(incomplete_reads))
+    return router
 
 
 def change_fields(outcome: Any) -> dict:
