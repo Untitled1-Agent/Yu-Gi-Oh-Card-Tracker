@@ -117,13 +117,14 @@ class CatalogUpdates:
             new = None
             if not str(done.get(language) or "").startswith(f"{version}/") or previous is None:
                 params = {} if language == "en" else {"language": language}
-                new = await self.client.download(name, YGO_API + "cardinfo.php", params, check=check_cards)
+                new = await self.client.download(name, YGO_API + "cardinfo.php", params, check=check_cards, reuse=False)
             if codes is None:
                 english = new or previous if language == "en" else await io_bound(self.client.store.read, "ygoprodeck_en")
                 codes = await io_bound(self.facts, english or new or previous, rows if english else [])
             result["languages"][language] = await self.apply(language, new or previous, previous, rows, dry_run, codes)
             if dry_run:
                 self.client._held.pop(name, None)
+                await io_bound(self.client.store.drop_held, "ygoprodeck", name)
                 continue
             if new is not None:
                 await self.client.keep(name)

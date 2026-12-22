@@ -468,16 +468,18 @@ class SourceClient:
 
     async def download(self, name: str, url: str, params: Optional[Mapping[str, Any]] = None, *,
                        check: Callable[[Any], Checked], accept_smaller: bool = False,
+                       reuse: bool = True,
                        on_refused: Optional[Callable[[bytes], None]] = None) -> Optional[Any]:
         """Download, check and hold a document without storing it: call :meth:`keep` once it was used.
         None when the source says that nothing changed. A download that fails its check, or has more than 5 %
         fewer entries than the last good one, raises SourceError and leaves the old one in place; with
         ``accept_smaller`` it is believed on the third day with the same size (then :meth:`held` has ``smaller_than``).
+        ``reuse``: whether a download that was not finished lately may be used again instead of asking.
         ``on_refused`` (called off the event loop) gets the body of a refused download."""
         source = self.source_for(url).key
         entry = ((await io_bound(self.store.status)).get(source) or {}).get("documents", {}).get(name) or {}
         headers = {}
-        left = await io_bound(self.store.held, source, name, self.clock())
+        left = await io_bound(self.store.held, source, name, self.clock()) if reuse else None
         if left:
             body, facts = left
         else:
