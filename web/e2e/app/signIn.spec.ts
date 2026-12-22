@@ -106,6 +106,27 @@ test("nothing typed is lost when the session ends, on the page", async ({ page }
 });
 
 test("nothing typed is lost when the session ends, in an open window", async ({ page }) => {
+  await page.addInitScript(() => {
+    const log: unknown[] = [];
+    (window as unknown as { probe: unknown[] }).probe = log;
+    const name = (at: unknown) => (at instanceof Element ? `${at.tagName}#${at.id}.${at.className}` : String(at));
+    const say = (...what: unknown[]) => log.push([Math.round(performance.timeOrigin + performance.now()), ...what, name(document.activeElement)]);
+    for (const kind of ["focusin", "focusout", "keydown", "click"]) addEventListener(kind, (event) => say(kind, name(event.target)), true);
+    const focus = HTMLElement.prototype.focus;
+    HTMLElement.prototype.focus = function (...args) {
+      say("focus()", name(this), this.isConnected, this.closest("[inert]") !== null, new Error().stack?.split("\n").slice(1, 4).join(" < "));
+      focus.apply(this, args);
+      say("after focus()");
+    };
+    for (const kind of ["showModal", "close"] as const) {
+      const old = HTMLDialogElement.prototype[kind];
+      HTMLDialogElement.prototype[kind] = function (...args: []) {
+        say(kind, name(this));
+        old.apply(this, args);
+        say(`after ${kind}`);
+      };
+    }
+  });
   await page.clock.install();
   await openSignedIn(page, "/dev/components?part=windows");
   await page.getByRole("button", { name: "Move cards" }).click();
@@ -115,7 +136,10 @@ test("nothing typed is lost when the session ends, in an open window", async ({ 
   await noticeIt(page);
   await signInAgain(page);
   await expect(window.getByLabel("Storage")).toHaveValue("Red Box, third row");
-  await expect(window.getByLabel("Storage")).toBeFocused();
+  await expect(window.getByLabel("Storage")).toBeFocused().catch(async (error) => {
+    console.log("PROBE", JSON.stringify(await page.evaluate(() => [document.hasFocus(), (window as unknown as { probe: unknown[] }).probe])));
+    throw error;
+  });
   await page.keyboard.press("Escape");
   await expect(window).toBeHidden();
 });

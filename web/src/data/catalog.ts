@@ -96,6 +96,7 @@ export function useLibrary(source?: string | readonly string[]): LibraryState {
   const printings = useQuery({ ...printingsQuery(catalog), enabled, placeholderData: keepPreviousData });
   const vocabulary = useQuery({ ...vocabularyQuery(versions?.vocabulary ?? ""), enabled, placeholderData: keepPreviousData });
   const prices = useQuery({ ...pricesQuery(versions?.prices.version ?? ""), enabled, placeholderData: keepPreviousData });
+  ((window as unknown as { probe: unknown[] }).probe ??= []).push([Math.round(performance.now()), 'render', versions?.prices.version, prices.status, prices.fetchStatus, prices.isPlaceholderData, prices.data?.version]);
   const collections = useQueries({ queries: files.map(collectionQuery) });
   const collection = allOf(collections.map(({ data }) => data));
 
@@ -169,6 +170,7 @@ const nowWhole = (parts: Partial<CatalogParts>) => (whole = wholeCatalog(whole, 
 function useJoined({ cards, printings, vocabulary, prices, collection, complete }: Parts): Library | undefined {
   return useMemo(() => {
     const catalog = nowWhole({ cards, printings, prices });
+    ((window as unknown as { probe: unknown[] }).probe ??= []).push([Math.round(performance.now()), 'join', cards?.version, printings?.version, prices === 'failed' ? prices : prices?.version, catalog?.prices === 'failed' ? 'failed' : catalog?.prices?.version, !!vocabulary, complete]);
     if (!catalog || !vocabulary || !complete) return undefined;
     return join({ ...catalog, vocabulary, collection });
   }, [cards, printings, vocabulary, prices, collection, complete]);

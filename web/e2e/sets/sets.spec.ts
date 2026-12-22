@@ -246,7 +246,10 @@ test("prices whose version just ended are loaded again without a word, and nothi
   const before = await choice.boundingBox();
   await expect(page.getByText("The prices could not be loaded")).toHaveCount(0);
   answer.resolve();
-  await expect(wall(page).filter({ hasText: "€" }).first()).toBeVisible();
+  await expect(wall(page).filter({ hasText: "€" }).first()).toBeVisible().catch(async (error) => {
+    console.log("PROBE", JSON.stringify(await page.evaluate(() => [performance.now(), document.visibilityState, (window as unknown as { probe: unknown[] }).probe])));
+    throw error;
+  });
   expect(await choice.boundingBox()).toEqual(before);
 });
 

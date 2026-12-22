@@ -8,6 +8,8 @@ import type { paths } from "./schema";
 /** The server accepts changes with the session cookie only together with this header. */
 export const CLIENT_HEADERS = { "X-OpenYuGi-Client": "web" };
 
+const probe = (...what: unknown[]) => ((window as unknown as { probe: unknown[] }).probe ??= []).push([Math.round(performance.now()), ...what]);
+
 async function trackedFetch(request: Request): Promise<Response> {
   let response: Response;
   try {
@@ -71,7 +73,9 @@ const send = (method: string) => async (template: string, { params, body, header
       method, headers: all, signal, keepalive, body: body === undefined ? null : isForm ? body : JSON.stringify(body),
     }),
   );
+  if (template.includes('/app/')) probe('head', template, response.status);
   const text = await wholeText(response);
+  if (template.includes('/app/')) probe('body', template, text.length);
   if (response.ok) return { data: text ? JSON.parse(text) : undefined, response };
   let error: unknown = text;
   try {
