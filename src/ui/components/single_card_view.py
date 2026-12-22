@@ -1,8 +1,12 @@
-from nicegui import ui, run
+from nicegui import background_tasks, ui, run
 from src.core.models import ApiCardSet
 from src.services.ygo_api import ApiCard, ygo_service
+from src.services.collection_editor import CollectionEditor
 from src.services.image_manager import image_manager
+from src.services import image_sync
 from src.services.pricing_service import pricing_service
+from src.services.purchases_service import purchases_service
+from src.services.async_utils import io_bound
 from src.core.utils import transform_set_code, generate_variant_id, normalize_set_code, extract_language_code, LANGUAGE_COUNTRY_MAP
 from src.core.constants import CARD_CONDITIONS
 from typing import List, Optional, Dict, Set, Callable, Any
@@ -41,6 +45,10 @@ class SingleCardView:
         Prioritizes local high-res > remote high-res.
         If local high-res is missing but remote high-res is available, downloads it in background.
         """
+        try:
+            self._show_image_attribution(img_id, high_res_remote_url or low_res_url, image_element)
+        except Exception as exc:  # attribution must never break the detail view
+            logger.debug("Image attribution not shown: %s", exc)
         if not img_id:
                 image_element.source = high_res_remote_url or low_res_url
                 return
@@ -68,6 +76,20 @@ class SingleCardView:
 
                 # Run in background
                 asyncio.create_task(download_task())
+
+    @staticmethod
+    def _show_image_attribution(img_id: Optional[int], remote_url: Optional[str], image_element: ui.image) -> None:
+        """Source of the image shown (#621): from data/image_sources.json, else the catalog URL's host."""
+        info = image_sync.attribution_for(img_id, True, fallback_url=remote_url)
+        label = getattr(image_element, '_oy_attribution', None)
+        if label is None:
+            with image_element.parent_slot:
+                label = ui.label('').classes('oy-image-attribution absolute bottom-1 left-0 right-0 text-center '
+                                             'text-[10px] text-grey-6 select-none')
+            image_element._oy_attribution = label
+        text = info['attribution'] if info else ''
+        label.set_text(text)
+        label.set_visibility(bool(text))
 
     def _get_flag_url(self, set_code_key: str) -> Optional[str]:
         """Helper to extract language from set code key and return flag URL."""
@@ -98,6 +120,20 @@ class SingleCardView:
         if countries:
             tasks = [image_manager.ensure_flag_image(c) for c in countries]
             await asyncio.gather(*tasks)
+
+    @staticmethod
+    def _only_storage(collection, card_id, variant_id, language, condition, first_edition, storage_options=None):
+        """The storage that holds every owned copy of this row, to preselect it; ``None``
+        if there is none or more than one."""
+        if collection is None or not variant_id:
+            return None
+        places = {entry.storage_location for entry in CollectionEditor.stacks_in(
+            collection, card_id, variant_id, language, condition, first_edition)}
+        if len(places) != 1:
+            return None
+        place = places.pop()
+        known = storage_options if storage_options is not None else {s.name for s in collection.storage_definitions}
+        return place if place in known else None
 
     def _render_inventory_management(
         self,
@@ -617,7 +653,9 @@ class SingleCardView:
                 'condition': condition,
                 'first_edition': first_edition,
                 'set_base_code': initial_base_code,
-                'image_id': image_id
+                'image_id': image_id,
+                'storage_location': self._only_storage(current_collection, card.id, variant_id, language,
+                                                       condition, first_edition, storage_options),
             }
 
             def get_ownership_text(set_base_code, rarity, image_id, language, condition, first_edition):
@@ -807,15 +845,13 @@ class SingleCardView:
                                 matched_variant_id = generate_variant_id(card.id, final_code, input_state['rarity'], input_state['image_id'])
 
                             has_cm_daily = False
-                            if matched_variant_id and c_id_str in pricing_service.daily_pricing:
-                                var_prices = pricing_service.daily_pricing[c_id_str].get(matched_variant_id, {})
-                                cm_prices = var_prices.get('cardmarket', {})
-                                if cm_prices:
-                                    # Get the most recent date
-                                    latest_date = sorted(cm_prices.keys())[-1]
-                                    latest_price = cm_prices[latest_date]
-                                    lbl_cm.text = f"€{latest_price:.2f}"
-                                    has_cm_daily = True
+                            # The printing's newest EUR market value, else the card-level one (D4).
+                            info = pricing_service.market_price_info(c_id_str, matched_variant_id)
+                            if info is not None and info.get("price") is not None:
+                                lbl_cm.text = f"€{float(info['price']):.2f}"
+                                has_cm_daily = True
+                                source_text = pricing_service.describe_market_source(info)
+                                lbl_cm.props(f'title="{source_text}"' if source_text else 'title=""')
 
                             if not has_cm_daily:
                                 # Fallback to default cardmarket price
@@ -823,6 +859,7 @@ class SingleCardView:
                                 if card.card_prices and card.card_prices[0].cardmarket_price:
                                     default_cm = f"€{card.card_prices[0].cardmarket_price}"
                                 lbl_cm.text = default_cm
+                                lbl_cm.props('title="YGOPRODeck card price"' if default_cm != '-' else 'title=""')
 
                             cur_owned, locations_text = get_ownership_text(
                                 input_state['set_base_code'],
@@ -841,6 +878,31 @@ class SingleCardView:
                             render_chart()
 
                         chart_container = ui.element('div').classes('oy-single-card-chart w-full mb-5')
+                        purchases_container = ui.element('div').classes('w-full mb-5').props('data-testid="variant-purchases"')
+
+                        async def render_purchases(var_id: str) -> None:
+                            try:
+                                rows = await io_bound(purchases_service.purchases_for_variant, card.id, var_id)
+                                basis = await io_bound(purchases_service.cost_basis, card.id, var_id)
+                            except Exception as exc:
+                                logger.warning("Could not load purchases for %s: %s", var_id, exc)
+                                return
+                            if purchases_container.is_deleted:
+                                return
+                            purchases_container.clear()
+                            if not rows:
+                                return
+                            with purchases_container:
+                                ui.label('Purchase History').classes('text-sm font-bold text-gray-300 mb-1')
+                                for cur, b in sorted(basis.items()):
+                                    ui.label(f"Cost basis: {b['quantity']} bought, average {b['average']:.2f} {cur}"
+                                             ).classes('text-xs text-gray-400')
+                                for r in rows[:20]:
+                                    parts = [r['order_date'] or 'No date', r['seller'] or r['platform'],
+                                             f"{r['quantity']}× {r['unit_price']:.2f} {r['currency']}",
+                                             r['condition'] or '', r['language'] or '',
+                                             '1st Edition' if r.get('first_edition') else ('Unlimited' if r.get('first_edition') is False else '')]
+                                    ui.link(' · '.join(p for p in parts if p), f"/purchases?order={r['order_id']}").classes('text-xs block')
 
                         def calculate_daily_averages(card_id: str, var_id: str) -> List[Dict[str, float]]:
                             if not card_id or not var_id:
@@ -896,6 +958,7 @@ class SingleCardView:
                                 matched_variant_id = generate_variant_id(card.id, final_code, input_state['rarity'], input_state['image_id'])
 
                             daily_averages = calculate_daily_averages(card.id, matched_variant_id)
+                            background_tasks.create(render_purchases(matched_variant_id), name='variant-purchases')
 
                             with chart_container:
                                 if daily_averages:
@@ -1241,7 +1304,8 @@ class SingleCardView:
         on_save_callback: Callable[[str, str, int, str], Any],
         on_delete_callback: Callable[[], Any] = None,
         on_add_callback: Callable[[str, str, int], Any] = None,
-        known_variants: List[Any] = None
+        known_variants: List[Any] = None,
+        on_save_card_callback: Callable[[Dict[str, Any]], Any] = None,
     ):
         try:
             # find variant to get its cardmarket_url
@@ -1299,6 +1363,9 @@ class SingleCardView:
                             ui.label(f"Edit Database Entry: {card.name}").classes('oy-single-card-title text-2xl sm:text-3xl')
                             ui.label(f"Card ID: {card.id}").classes('oy-single-card-meta')
                             ui.label(f"Variant ID: {variant_id}").classes('oy-single-card-meta')
+
+                        if on_save_card_callback:
+                            self._render_card_fields_form(card, on_save_card_callback)
 
                         # Form
                         with ui.card().classes('oy-single-card-panel w-full p-5 sm:p-6 gap-5'):
@@ -1420,6 +1487,51 @@ class SingleCardView:
 
         except Exception as e:
             logger.error(f"Error opening db edit view: {e}", exc_info=True)
+
+    def _render_card_fields_form(self, card: ApiCard, on_save: Callable[[Dict[str, Any]], Any]) -> None:
+        """Card text and stats; saved edits are kept across database refreshes."""
+        original = {
+            'name': card.name, 'desc': card.desc or '', 'archetype': card.archetype or '',
+            'atk': card.atk, 'def': card.def_, 'level': card.level,
+        }
+        values = dict(original)
+        with ui.expansion('Edit Card Details', icon='edit_note').classes('oy-single-card-panel w-full') \
+                .props('data-testid="db-card-details"'):
+            with ui.column().classes('w-full gap-3 p-2'):
+                ui.input('Name', value=values['name'],
+                         on_change=lambda e: values.update({'name': e.value})).classes('w-full').props('dark')
+                ui.textarea('Card Text', value=values['desc'],
+                            on_change=lambda e: values.update({'desc': e.value})).classes('w-full').props('dark autogrow')
+                ui.input('Archetype', value=values['archetype'],
+                         on_change=lambda e: values.update({'archetype': e.value})).classes('w-full').props('dark')
+                stats_row = ui.row().classes('w-full gap-3 no-wrap')
+                stats_row.set_visibility('Monster' in (card.type or '') or card.type == 'Token')  # none for Spells/Traps
+                with stats_row:
+                    for key, label in (('atk', 'ATK'), ('def', 'DEF'), ('level', 'Level/Rank')):
+                        ui.number(label, value=values[key], format='%d',
+                                  on_change=lambda e, k=key: values.update({k: None if e.value is None else int(e.value)})) \
+                            .classes('flex-1').props('dark clearable')
+
+                async def save_card():
+                    def norm(key, value):
+                        return None if key == 'archetype' and value == '' else value
+                    changed = {
+                        key: norm(key, value) for key, value in values.items()
+                        if norm(key, value) != norm(key, original[key])
+                    }
+                    if not changed:
+                        ui.notify('No card changes to save.', type='info')
+                        return
+                    if not (values['name'] or '').strip():
+                        ui.notify('Name must not be empty.', type='warning')
+                        return
+                    if await on_save(changed):
+                        original.update(values)
+                        ui.notify('Card details saved; they are kept when the database is refreshed.', type='positive')
+                    else:
+                        ui.notify('Failed to save card details.', type='negative')
+
+                ui.button('Save Card Details', on_click=save_card).props('color=positive icon=save outline')
 
     async def open_db_consolidated_view(
         self,
