@@ -99,6 +99,23 @@ def test_refused_ban_lists_are_reported_and_not_asked_again(monkeypatch, tmp_pat
     assert len(list((tmp_path / "bans").iterdir())) == 3  # the other lists were saved
 
 
+def test_konami_is_not_asked_while_it_is_switched_off(monkeypatch, tmp_path):
+    calls = []
+
+    def get(url, headers=None, timeout=None):
+        calls.append(url)
+        key = "ban_" + url.split("=")[-1]
+        return SimpleNamespace(status_code=200, headers={}, text="", json=lambda: {"data": [{"id": 1, "banlist_info": {key: "Banned"}}]})
+
+    monkeypatch.setattr(bans, "requests", SimpleNamespace(get=get, head=get))
+    monkeypatch.setattr(bans, "BANLIST_DIR", str(tmp_path / "bans"))
+    monkeypatch.setattr(bans, "source_enabled", lambda source: source != "konami")
+    service = bans.BanlistService()
+    asyncio.run(service.fetch_default_banlists())
+    assert calls and not any("yugioh-card.com" in u for u in calls)
+    assert len(service.problems) == 1 and "switched off" in service.problems[0]
+
+
 def test_an_old_refusal_is_forgotten(monkeypatch):
     until = sources.remember_refusal("https://shop.example/a", 403)
     assert sources.refused_until("https://shop.example/b") == until
