@@ -47,11 +47,29 @@ class ParsedRow:
     comment: Optional[str] = None # New field for comments
     purchase_price: Optional[float] = None
     currency: str = "EUR"
+    version_hint: Optional[str] = None  # "V.2 - Common": which of several versions Cardmarket means
 
     # Derived/Resolved fields
     set_rarity: str = "" # Full rarity name
     set_condition: str = "" # Full condition name
     failure_reason: Optional[str] = None
+
+@dataclass
+class OrderLine:
+    """One article of an order, whatever it is; nothing on the document is left out."""
+    kind: str  # "card", "sealed", "accessory", "unread" (looks like an article) or "text" (does not)
+    section: str
+    text: str
+    card: Optional[ParsedRow] = None
+    quantity: int = 0
+    name: str = ""
+    language: Optional[str] = None
+    code: Optional[str] = None  # expansion code as printed on the document
+    comment: Optional[str] = None
+    price: Optional[float] = None
+    currency: str = "EUR"
+    price_text: str = ""  # as printed; "1.000 EUR" is not one number for certain
+
 
 @dataclass
 class OrderMeta:
@@ -110,6 +128,28 @@ def parse_order_meta(text: str) -> OrderMeta:
         elif lowered.startswith(("total", "gesamt")):
             meta.total, meta.currency = value, currency
     return meta
+
+
+_ACCESSORY = re.compile(r"sleeve|dice|\bdie\b|playmat|play mat|deck box|binder|album|coin|accessor|memorabilia|magazine|"
+                        r"token pack|h(?:ü|ue)llen|w(?:ü|ue)rfel|spielmatte", re.IGNORECASE)
+_SEALED = re.compile(r"booster|display|\bbox|\bdeck|\btin|promo product|bundle|special edition|\bcase|\bset|lot", re.IGNORECASE)
+_VERSION = re.compile(r"\s*\((V\.\d+(?:\s*-\s*[^)]+)?)\)")
+_PRICE_TAIL = r"([\d,.]+\s*(?:EUR|USD|GBP|CHF|€|\$))$"
+# "1 Some Box EN CODE any comment 15,69 EUR"; the language must be a real one, names contain capitals too.
+_ARTICLE = re.compile(r"^(\d+)x?\s+(.+?)\s+(EN|DE|FR|IT|ES|PT|JP|KR|AE|CN|TC|SC)\s+([A-Z0-9]{2,6})(?:\s+(.+?))?\s+" + _PRICE_TAIL)
+_ARTICLE_PLAIN = re.compile(r"^(\d+)x?\s+(.+?)\s+" + _PRICE_TAIL)
+_MAX_LINE = 600  # longer lines are no articles, and matching them would take long
+_ORDER_SUMMARY = ("artikelwert", "warenwert", "versand", "gesamt", "treuhandservice", "inhalt", "zwischensumme",
+                  "seite ", "unbezahlt", "bezahlt")
+
+
+def section_kind(header: str) -> Optional[str]:
+    """What the articles below a header are; ``None`` if the header is not about articles."""
+    if "singles" in header.lower() or "einzelkarten" in header.lower():
+        return "card"
+    if _ACCESSORY.search(header):
+        return "accessory"
+    return "sealed" if header.lower().startswith("yugioh") or _SEALED.search(header) else None
 
 
 class CardmarketParser:
@@ -202,6 +242,94 @@ class CardmarketParser:
         return rows
 
     @staticmethod
+    def parse_card_line(line: str) -> Optional[ParsedRow]:
+        """One line of the singles section, or ``None`` if it has another form."""
+        match = CardmarketParser.LINE_REGEX.match(line)
+        if not match:
+            return None
+        qty_str, name, number, lang, cond, prefix, rarity_abbr, first_ed, comment, price = match.groups()
+        unit_price, currency = _parse_cm_price(price)
+        version = _VERSION.search(name)
+        return ParsedRow(
+            quantity=int(qty_str),
+            name=_VERSION.sub("", name).strip(),
+            number=number,
+            language=lang,
+            condition=cond,
+            set_condition=CardmarketParser.CONDITION_MAP.get(cond, "Near Mint"),
+            set_prefix=prefix,
+            rarity_abbr=rarity_abbr,
+            set_rarity=CardmarketParser.RARITY_MAP.get(rarity_abbr, rarity_abbr),
+            first_edition=bool(first_ed),
+            original_line=line,
+            comment=comment.strip() if comment else None,
+            purchase_price=unit_price,
+            currency=currency,
+            version_hint=version.group(1) if version else None,
+        )
+
+    @staticmethod
+    def _article(line: str, section: str, kind: str) -> Optional[OrderLine]:
+        if len(line) > _MAX_LINE:
+            return None
+        if kind == "card":
+            card = CardmarketParser.parse_card_line(line)
+            return None if card is None else OrderLine(
+                "card", section, line, card, card.quantity, card.name, card.language, card.set_prefix, card.comment,
+                card.purchase_price, card.currency, " ".join(line.split()[-2:]))
+        match = _ARTICLE.match(line)
+        if match:
+            quantity, name, language, code, comment, price = match.groups()
+        else:
+            match = _ARTICLE_PLAIN.match(line)
+            if not match:
+                return None
+            (quantity, name, price), language, code, comment = match.groups(), None, None, None
+        amount, currency = _parse_cm_price(price)
+        if amount is None:
+            return None
+        return OrderLine(kind, section, line, None, int(quantity), name, language, code, comment, amount, currency, price)
+
+    @staticmethod
+    def parse_order(text: str) -> List[OrderLine]:
+        """Every article of an order document: cards, sealed products, accessories, and what could
+        not be read. A line wrapped by the document is put together."""
+        out: List[OrderLine] = []
+        section, kind = "", None
+        lines = [" ".join(raw.split()) for raw in text.splitlines()]
+        index = 0
+        while index < len(lines):
+            line = lines[index]
+            index += 1
+            if not line:
+                continue
+            if line.endswith(":") and not line[0].isdigit():
+                section, kind = line[:-1].strip(), section_kind(line)
+                continue
+            lowered = line.lower()
+            if any(lowered.startswith(p.lower()) for p in CardmarketParser.SUMMARY_LINE_PREFIXES + _ORDER_SUMMARY):
+                continue
+            article = CardmarketParser._article(line, section, kind or "sealed")
+            if article is None and kind is not None:
+                for extra in (1, 2):
+                    part = lines[index:index + extra]
+                    if len(part) < extra or not part[-1] or part[-1].endswith(":") \
+                            or CardmarketParser._article(part[-1], section, kind):
+                        break
+                    joined = CardmarketParser._article(" ".join([line, *part]), section, kind)
+                    if joined is not None:
+                        article, index = joined, index + extra
+                        break
+            if article is not None and kind is not None:
+                out.append(article)
+            elif article is not None:  # outside every known section
+                out.append(OrderLine("unread", section, line))
+            elif kind is not None:
+                looks = line[0].isdigit() or re.search(_PRICE_TAIL, line)
+                out.append(OrderLine("unread" if looks else "text", section, line[:_MAX_LINE]))
+        return out
+
+    @staticmethod
     def parse_text_with_failures(text: str) -> Tuple[List[ParsedRow], List[ParsedRow]]:
         rows: List[ParsedRow] = []
         failed_rows: List[ParsedRow] = []
@@ -233,34 +361,9 @@ class CardmarketParser:
             if any(line.startswith(prefix) for prefix in CardmarketParser.SUMMARY_LINE_PREFIXES):
                 continue
 
-            match = CardmarketParser.LINE_REGEX.match(line)
-            if match:
-                qty_str, name, number, lang, cond, prefix, rarity_abbr, first_ed_group, comment_group, price_group = match.groups()
-
-                full_condition = CardmarketParser.CONDITION_MAP.get(cond, "Near Mint")
-                full_rarity = CardmarketParser.RARITY_MAP.get(rarity_abbr, rarity_abbr)
-                is_first_ed = bool(first_ed_group)
-                unit_price, currency = _parse_cm_price(price_group)
-
-                # Cleanup Name
-                clean_name = re.sub(r'\s*\(V\.\d+\s*-\s*[^\)]+\)', '', name).strip()
-
-                rows.append(ParsedRow(
-                    quantity=int(qty_str),
-                    name=clean_name,
-                    number=number,
-                    language=lang,
-                    condition=cond,
-                    set_condition=full_condition,
-                    set_prefix=prefix,
-                    rarity_abbr=rarity_abbr,
-                    set_rarity=full_rarity,
-                    first_edition=is_first_ed,
-                    original_line=line,
-                    comment=comment_group.strip() if comment_group else None,
-                    purchase_price=unit_price,
-                    currency=currency,
-                ))
+            row = CardmarketParser.parse_card_line(line)
+            if row is not None:
+                rows.append(row)
             else:
                 logger.warning(f"Failed to parse Cardmarket singles line: {line}")
                 failed_rows.append(ParsedRow(
