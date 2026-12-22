@@ -29,7 +29,7 @@ from src.services.importers.adapters import (
 )
 from src.services.importers.models import (
     AdapterParseResult, AmbiguousImportItem, FailedImportRow, ImportRecord, ResolvedImportItem, normalize_condition,
-    normalize_language,
+    normalize_language, normalize_rarity,
 )
 from src.services.importers.resolver import VariantResolver
 from src.services.ledger.money import MAX_MINOR, exponent, format_amount
@@ -68,7 +68,9 @@ def read_price(text: str, currency: str) -> Tuple[Optional[int], str]:
     said = currency_of(text)
     if said is not None and said != currency:
         return None, f"{shown} is not in {currency}; enter it."
-    number = re.sub(r"[\s']", "", _CURRENCY.sub("", text))
+    number = _CURRENCY.sub("", text).strip()
+    if re.fullmatch(r"[0-9]{1,3}(?:[\s'][0-9]{3})+(?:[.,][0-9]+)?", number):  # "1 000,00"
+        number = re.sub(r"[\s']", "", number)
     if not re.fullmatch(r"[0-9]{1,12}(?:[.,][0-9]+)*", number):
         return None, f"{shown} could not be read."
     marks = re.findall(r"[.,]", number)
@@ -148,10 +150,15 @@ def read_source(draft: Draft, content: bytes, resolver: VariantResolver, column_
     except (csv.Error, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as exc:
         logger.warning("Import source of kind %s could not be read", draft.kind, exc_info=True)
         raise UnreadableSource(f"this file does not have the form that was expected ({type(exc).__name__})") from None
-    if len(draft.rows) > MAX_ROWS:
-        raise UnreadableSource(f"more than {MAX_ROWS} rows; split the file")
+    _not_too_many(len(draft.rows))
     for row in draft.rows:
         _within_limits(row)
+
+
+def _not_too_many(rows: int) -> None:
+    """Asked before the rows are matched, which takes most of the time."""
+    if rows > MAX_ROWS:
+        raise UnreadableSource(f"more than {MAX_ROWS} rows; split the file")
 
 
 def _read(draft: Draft, content: bytes, resolver: VariantResolver, column_map: Optional[dict], preset: Optional[str],
@@ -176,7 +183,9 @@ def _read(draft: Draft, content: bytes, resolver: VariantResolver, column_map: O
         _read_order(draft, text, resolver)
     else:
         draft.kind = "card_list"
-        draft.ignored_lines = [line.strip() for line in text.splitlines() if line.strip().startswith(("#", "//"))]
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        draft.ignored_lines = [line for line in lines if line.startswith(("#", "//"))]
+        _not_too_many(len(lines) - len(draft.ignored_lines))
         _add_records(draft, CardmarketAdapter()._parse_wants_list(text), resolver)
 
 
@@ -208,15 +217,15 @@ def _read_order(draft: Draft, text: str, resolver: VariantResolver) -> None:
     meta = parse_order_meta(text)
     order = draft.order
     order.platform, order.reference, order.seller = "cardmarket", meta.order_id, meta.seller or ""
-    order.date = meta.order_date
+    order.date = _warned(draft, "Date of the order", read_date(meta.date_text))
     lines = CardmarketParser.parse_order(text)
+    _not_too_many(sum(1 for line in lines if line.kind != "text"))
     currencies = Counter(currency_of(line.price_text) for line in lines if line.price_text)
-    order.currency = currencies.most_common(1)[0][0] or meta.currency if currencies else meta.currency
+    head = [currency_of(t) for name in ("total", "articles", "shipping") for t in meta.amount_texts.get(name, ())]
+    order.currency = (currencies.most_common(1)[0][0] if currencies else None) or next(filter(None, head), "EUR")
     if len(currencies) > 1:
         draft.warnings.append(f"The articles are priced in several currencies; those not in {order.currency} have no price.")
-    order.shipping, order.fees = (read_number(value, order.currency)[0] or 0 for value in (meta.shipping, meta.fees))
-    order.stated_articles = read_number(meta.article_value, order.currency)[0]
-    order.stated_total = read_number(meta.total, order.currency)[0]
+    _read_totals(draft, meta.amount_texts)
     draft.options.record_purchase = True
     for line in lines:
         if line.kind == "text":
@@ -228,13 +237,40 @@ def _read_order(draft: Draft, text: str, resolver: VariantResolver) -> None:
         draft.warnings.append("No articles were found in this document.")
 
 
+def _warned(draft: Draft, what: str, answer: Tuple[Any, str]) -> Any:
+    value, note = answer
+    if note:
+        draft.warnings.append(f"{what}: {note}")
+    return value
+
+
+def _read_totals(draft: Draft, printed: Dict[str, List[str]]) -> None:
+    """Shipping, fees and totals, read by the same rules as the rows. What is not certain stays open."""
+    order, found = draft.order, {}
+    for name, label in (("articles", "Value of the articles"), ("shipping", "Shipping"), ("fees", "Fees"), ("total", "Total")):
+        texts = printed.get(name, [])
+        values = [_warned(draft, label, read_price(text, order.currency)) for text in texts]
+        if name != "fees" and len(set(values)) > 1 and None not in values:
+            draft.warnings.append(f"{label}: the document names several amounts ({', '.join(texts)[:120]}); enter the right one.")
+            values = [None]
+        found[name] = None if None in values else sum(values) if name == "fees" else values[-1] if values else 0
+        if name in ("shipping", "fees") and found[name] is None:
+            order.unclear.append(name)
+    order.shipping, order.fees = found["shipping"] or 0, found["fees"] or 0
+    order.stated_articles = found["articles"] if printed.get("articles") else None
+    order.stated_total = found["total"] if printed.get("total") else None
+
+
 def _order_row(line: OrderLine, number: int, currency: str, resolver: VariantResolver) -> Row:
     row = Row(id=number, kind=line.kind, source_text=line.text, section=line.section, name=line.name,
               quantity=line.quantity, comment=line.comment, code=line.code)
     if line.kind == "unread":
         row.problem = "This line could not be read; say what it is, or leave it out."
         return row
-    row.unit_amount = _noted(row, read_price(line.price_text, currency))
+    if re.search(r"\d \d", line.price_text):
+        row.notes.append(f"The price {line.price_text!r} can be read in two ways; enter it.")
+    else:
+        row.unit_amount = _noted(row, read_price(line.price_text, currency))
     if line.language or line.card is not None:
         row.language = _language(row, line.language)
     if line.card is not None:
@@ -303,6 +339,7 @@ def _read_csv(draft: Draft, text: str, resolver: VariantResolver, column_map: Op
     draft.kind = "csv"
     separator = separator or CsvColumnMapperAdapter.detect_delimiter(text)
     headers, lines = _table(text, separator)
+    _not_too_many(len(lines))
     preset = preset or CsvColumnMapperAdapter.detect_preset(headers)
     if preset not in CSV_PRESETS:
         raise UnreadableSource(f"unknown preset; use one of {', '.join(CSV_PRESETS)}")
@@ -395,6 +432,7 @@ def _read_backup(draft: Draft, text: str, resolver: VariantResolver) -> None:
 
 def _add_records(draft: Draft, parsed: AdapterParseResult, resolver: VariantResolver) -> None:
     draft.warnings += parsed.warnings
+    _not_too_many(len(parsed.records) + len(parsed.failed_rows))
     currency = draft.order.currency
     for entry in sorted([*parsed.records, *parsed.failed_rows], key=lambda e: e.row_index or 0):  # as in the file
         number = len(draft.rows) + 1
@@ -449,7 +487,10 @@ def _match(row: Row, record: ImportRecord, resolver: VariantResolver) -> None:
         _offer(row, [Printing(card_id=c.card_id, variant_id=c.variant_id, name=c.card_name, set_code=c.set_code,
                               set_name=c.set_name, rarity=c.rarity, image_id=c.image_id) for c in found.candidates])
         row.problem = f"{len(found.candidates)} printings fit; choose one."
-        if "did not match" in found.reason:
+        if record.rarity and not any(_same_rarity(record.rarity, c.rarity) for c in found.candidates):
+            card = resolver._lookup_card_by_id(found.candidates[0].card_id)  # similar rarities only: offer every one
+            offered = {p.variant_id: p for p in [*row.alternatives, *printings(resolver, card)]}
+            _offer(row, list(offered.values()))
             row.problem = f"The rarity {record.rarity!r} is not known for this card number; choose the printing."
     else:
         row.problem = found.reason
@@ -464,6 +505,14 @@ def _same_name(a: str, b: str) -> bool:
     return normalize_card_name(a) == normalize_card_name(b)
 
 
+def _same_rarity(said: str, known: str) -> bool:
+    """The same after known abbreviations. "Rare" is part of "Ultra Rare", but not the same."""
+    def plain(rarity: str) -> str:
+        return " ".join(normalize_rarity(rarity).lower().replace("\u2019", "'").split())
+
+    return plain(said) == plain(known)
+
+
 def _doubt(record: ImportRecord, chosen: Printing, resolver: VariantResolver) -> str:
     """The resolver falls back to the name when set or number lead nowhere. Such a match is only a
     suggestion: it must not be taken over as if the document said so."""
@@ -473,6 +522,8 @@ def _doubt(record: ImportRecord, chosen: Printing, resolver: VariantResolver) ->
     said = re.search(r"\d+$", (record.card_number or "").strip())
     if said and number and int(said.group()) != int(number.group()):
         return f"The document says number {record.card_number}, which is another card; choose the printing."
+    if record.rarity and record.rarity.strip() and not _same_rarity(record.rarity, chosen.rarity):
+        return f"The rarity {record.rarity.strip()[:60]!r} is not known for this card number, only {chosen.rarity}; choose the printing."
     if record.set_name and not record.set_prefix and not record.set_code and chosen.set_name:
         ours, theirs = record.set_name.strip().lower(), chosen.set_name.lower()
         if ours not in theirs and theirs not in ours:

@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 from src.services.ledger.model import (
-    ADJUST_IN, ADJUST_OUT, ADJUST_REASONS, ItemRef, OpenInfo, Pull, Transaction,
+    ADJUST_IN, ADJUST_OUT, ADJUST_REASONS, NEVER_ARRIVED, ItemRef, OpenInfo, Pull, Transaction,
 )
 from src.services.ledger.money import BASE_CURRENCY, convert, portion, split
 
@@ -168,6 +168,8 @@ class Lot:
     provisional: bool = False
     estimated: bool = False  # a pulled card without a price: its share rests on the median value
     expected: int = 0  # copies left that the owner has not confirmed as received
+    announced: int = 0  # the same before missing, not sent and cancelled copies were taken off
+    never_came: int = 0  # part of ``used``: missing, not sent, cancelled
     unknown_reason: Optional[str] = None
 
     @property
@@ -293,6 +295,12 @@ def _base_amounts(tx: Transaction) -> Tuple[List[Optional[int]], Optional[int]]:
     for index, value in zip(known, totals):
         amounts[index] = value
     return amounts, waiting
+
+
+def _arrived_note(taken: int, lot: Lot) -> str:
+    arrived = lot.on_hand + lot.used - lot.never_came
+    return (f"{taken} {'copy' if taken == 1 else 'copies'} used, but only {arrived} of {lot.quantity} from {lot.date} arrived; "
+            "confirm first that the others arrived")
 
 
 def _shape_problems(tx: Transaction) -> List[str]:
@@ -532,14 +540,18 @@ def build_book(transactions: Mapping[str, Transaction], pulls: Mapping[str, Pull
                     continue
                 starts[(tx.id, line.id, index)] = lot.used
                 lot.used += source.quantity
+                if line.reason in NEVER_ARRIVED:
+                    lot.never_came += source.quantity
                 if lot.used > lot.quantity:
                     problems.append(f"{lot.item.label or lot.id}: {lot.used} copies used, but only {lot.quantity} "
                                     f"came from {lot.id}")
         for line in tx.lines:
             if tx.type == "buy" and line.expected:
-                book.lots[f"{tx.id}:{line.id}"].expected = line.expected
+                book.lots[f"{tx.id}:{line.id}"].announced = line.expected
     for lot in book.lots.values():
-        lot.expected = max(0, min(lot.expected, lot.remaining))
+        lot.expected = max(0, lot.announced - lot.never_came)
+        if lot.on_hand < 0 <= lot.remaining:
+            problems.append(f"{lot.item.label or lot.id}: {_arrived_note(lot.used - lot.never_came, lot)}")
     if problems:
         raise LedgerError(problems)
 

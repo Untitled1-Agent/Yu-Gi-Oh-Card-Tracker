@@ -241,11 +241,12 @@ def test_ordered_copies_are_counted_one_by_one(world):
         world.openings.assign([Assignment(card=card(2), source_ref="z", order_lot_id=lot)])
     # The other copy never came: it is not expected any more.
     world.ledger.record(tx("adjust", {"item": card(1).item(), "quantity": 1, "reason": "not_sent", "amount": "1.50"}))
-    assert [(x.expected, x.remaining) for x in world.ledger.lots(kind="card")] == [(1, 1)]
-    world.ledger.receive(bought)
-    assert world.ledger.lots(kind="card")[0].expected == 0
-    world.ledger.undo()
-    assert world.ledger.lots(kind="card")[0].expected == 1
+    assert [(x.expected, x.on_hand) for x in world.ledger.lots(kind="card")] == [(0, 1)]
+    assert world.ledger.receive(bought).result["copies"] == 0
+    with pytest.raises(ConflictError, match="only 0 copies"):
+        world.ledger.receive(bought, {"1": 1})
+    with pytest.raises(ConflictError, match="is expected from this purchase any more"):
+        world.openings.assign([Assignment(card=card(1), source_ref="b", order_lot_id=lot)])
 
 
 def test_a_box_still_marked_as_sealed_is_mentioned_never_used(world):

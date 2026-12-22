@@ -14,6 +14,7 @@ TransactionType = Literal["buy", "sell", "open", "expense", "adjust"]
 # What an ``adjust`` line does: copies come in, copies go out, or only money comes back.
 ADJUST_IN = frozenset({"opening_balance", "found"})
 ADJUST_OUT = frozenset({"missing", "not_sent", "cancelled", "lost", "damaged", "given_away"})
+NEVER_ARRIVED = frozenset({"missing", "not_sent", "cancelled"})  # these take ordered copies on their way first
 ADJUST_MONEY = frozenset({"refund"})
 ADJUST_REASONS = ADJUST_IN | ADJUST_OUT | ADJUST_MONEY
 EXTRA_KINDS = ("shipping", "fee", "discount", "other")

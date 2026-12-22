@@ -486,7 +486,8 @@ class OpeningService:
         tx_id, _, line_id = lot_id.partition(":")
         tx = draft.get("tx", tx_id, Transaction)
         line = next((l for l in tx.lines if l.id == line_id), None)
-        if line is None or not line.expected:
+        lot = draft.book().lots.get(lot_id)
+        if line is None or lot is None or not lot.expected:
             raise ConflictError(f"no copy of {card.name or card.set_code} is expected from this purchase any more", tx_id)
         if not (line.item.key == card.item().key or same_printing(line.item.info, card.item().info)):
             raise ConflictError(f"this purchase is about {line.item.label}, not {card.name or card.set_code}", tx_id)

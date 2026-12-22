@@ -127,6 +127,7 @@ class RowFilter(_Input):
     storage: Optional[str] = None
     noted: Optional[bool] = Field(None, description="Only rows with (or without) notes about what was assumed")
     edited: Optional[bool] = Field(None, description="Only rows you corrected (or did not)")
+    left_out: Optional[bool] = Field(None, description="Only rows you left out (or did not)")
 
 
 @dataclass
@@ -171,6 +172,7 @@ class ImportDraftService:
         self._collection: Optional[Tuple[Any, Collection]] = None  # last one compared with, only read
         self._drafts: Dict[str, Tuple[Any, Draft]] = {}  # recently read, shared: never changed
         self._heads: Dict[str, Tuple[Any, Draft]] = {}  # every draft without its rows
+        self._tidied = False
 
     # ------------------------------------------------------------------ files
     def _folder(self, draft_id: str) -> str:
@@ -220,7 +222,18 @@ class ImportDraftService:
     def _writing(self) -> Iterator[None]:
         path = os.path.join(self.directory, ".lock")
         with lock_for(path), process_lock(path):
+            if not self._tidied:
+                self._tidied = True
+                self._remove_leftovers()
             yield
+
+    def _remove_leftovers(self) -> None:
+        """Folders without a draft: the app stopped, or the disk was full, while one was created.
+        Creating happens under the lock, so none of them is still being written."""
+        for name in os.listdir(self.directory):
+            folder = os.path.join(self.directory, name)
+            if _ID.match(name) and not os.path.exists(os.path.join(folder, "draft.json")):
+                shutil.rmtree(folder, ignore_errors=True)
 
     # ------------------------------------------------------------------ create, list, throw away
     def create(self, content: bytes, filename: str = "", *, options: Optional[OptionsInput] = None,
@@ -253,8 +266,12 @@ class ImportDraftService:
             twin = next((d.id for d in self.list() if d.sha256 == digest), None)
             if twin:
                 draft.warnings.append(f"This source was read before ({twin}).")
-            self._write(self._folder(draft.id), "source.bin", content)
-            self._save(draft)
+            try:
+                self._write(self._folder(draft.id), "source.bin", content)
+                self._save(draft)
+            except BaseException:  # nothing of the document stays behind that nobody can see or delete
+                shutil.rmtree(self._folder(draft.id), ignore_errors=True)
+                raise
         audit.record("import_draft", draft.id, "create", summary=f"Read {draft.filename or 'pasted text'} for import",
                      metadata={"kind": draft.kind, "rows": len(draft.rows)})
         return self._view(draft) if twin else view, False
@@ -349,7 +366,8 @@ class ImportDraftService:
         wanted = wanted or RowFilter()
         words = self._select(view.plan.rows, RowFilter(q=wanted.q, kind=wanted.kind))
         chosen = self._select(words, RowFilter(status=wanted.status, set=wanted.set, rarity=wanted.rarity,
-                                               storage=wanted.storage, noted=wanted.noted, edited=wanted.edited))
+                                               storage=wanted.storage, noted=wanted.noted, edited=wanted.edited,
+                                               left_out=wanted.left_out))
         facets: Dict[str, Dict[str, int]] = {"status": {}, "kind": {}, "set": {}, "rarity": {}, "storage": {}}
         for plan in words:
             for name, value in (("status", plan.status), ("kind", plan.row.kind), ("set", _set_of(plan)),
@@ -372,7 +390,8 @@ class ImportDraftService:
             if (wanted.status and plan.status not in wanted.status) or (wanted.kind and row.kind not in wanted.kind) \
                     or (wanted.set and _set_of(plan) != wanted.set) or (wanted.storage and plan.storage != wanted.storage) \
                     or (wanted.rarity and (p is None or p.rarity != wanted.rarity)) \
-                    or wanted.noted not in (None, bool(row.notes)) or wanted.edited not in (None, bool(row.original)):
+                    or wanted.noted not in (None, bool(row.notes)) or wanted.edited not in (None, bool(row.original)) \
+                    or wanted.left_out not in (None, row.excluded):
                 continue
             if words:
                 text = " ".join(str(v) for v in (row.name, row.source_text, row.comment, row.storage, plan.storage, plan.reason,
@@ -444,6 +463,7 @@ class ImportDraftService:
         order, given = draft.order, data.model_fields_set
         if data.currency is not None and data.currency != order.currency:
             ImportDraftService._set_currency(draft, data.currency)
+            order.fx_rate = None  # it was the rate of the other currency
         for name in ("platform", "seller"):
             if name in given:
                 setattr(order, name, (getattr(data, name) or "").strip())
@@ -456,6 +476,7 @@ class ImportDraftService:
         for name in ("shipping", "fees"):
             if name in given:
                 setattr(order, name, parse_amount(getattr(data, name) or 0, order.currency))
+                order.unclear = [other for other in order.unclear if other != name]
 
     @staticmethod
     def _set_currency(draft: Draft, currency: str) -> None:

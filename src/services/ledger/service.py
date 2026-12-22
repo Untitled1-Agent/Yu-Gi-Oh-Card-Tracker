@@ -24,7 +24,7 @@ from src.core.actor_context import get_current_actor
 from src.core.audit import audit
 from src.services.ledger.book import Book, LedgerError, Lot, build_book
 from src.services.ledger.journal import Fault, Journal, JournalFault, Key, Operation
-from src.services.ledger.model import ADJUST_OUT, Extra, ItemRef, Line, Pull, Source, Transaction
+from src.services.ledger.model import ADJUST_OUT, NEVER_ARRIVED, Extra, ItemRef, Line, Pull, Source, Transaction
 from src.services.ledger.money import BASE_CURRENCY, MoneyError, parse_amount, parse_rate
 from src.services.ledger.repair import RepairLine, RepairRefused, accept_missing, history_details, missing_entries, missing_token
 
@@ -446,13 +446,15 @@ class LedgerService:
         """Confirm that ordered copies arrived (``line id -> copies``; default: everything)."""
         def change(draft: Draft) -> Dict[str, Any]:
             tx = draft.get("tx", transaction_id, Transaction)
-            known = {line.id: line for line in tx.lines}
-            wanted = {line.id: line.expected for line in tx.lines} if lines is None else lines
+            known, lots = {line.id: line for line in tx.lines}, draft.book().lots
+            # Without the copies that are known never to come.
+            waiting = {line_id: lots[f"{tx.id}:{line_id}"].expected if f"{tx.id}:{line_id}" in lots else 0 for line_id in known}
+            wanted = waiting if lines is None else lines
             for line_id, count in wanted.items():
                 if line_id not in known:
                     raise NotFoundError(f"line {line_id} not found")
-                if not 0 <= count <= known[line_id].expected:
-                    raise ConflictError(f"only {known[line_id].expected} copies of line {line_id} are still expected")
+                if not 0 <= count <= waiting[line_id]:
+                    raise ConflictError(f"only {waiting[line_id]} copies of line {line_id} are still expected")
                 known[line_id].expected -= count
             if any(wanted.values()):
                 draft.put_transaction(tx)
@@ -530,7 +532,8 @@ class LedgerService:
 
     @staticmethod
     def _allocate(draft: Draft, tx: Transaction, inputs: List[LineInput], previous: Dict[str, Line]) -> None:
-        """Pick lots for lines that did not name any: oldest first, the rest "unknown cost" (sales only)."""
+        """Pick lots for lines that did not name any: oldest first, the rest "unknown cost" (sales only).
+        Copies on their way can turn out missing or cancelled, but not be sold, lost or given away."""
         open_lines: List[Tuple[Line, LineInput]] = []
         for line, given in zip(tx.lines, inputs):
             sells = tx.type == "sell"
@@ -548,24 +551,36 @@ class LedgerService:
         if not open_lines:
             return
         lots = draft.book().lots
-        free = {lot.id: lot.remaining for lot in lots.values()}
-        for sign, group in ((1, previous.values()), (-1, tx.lines)):  # an edited sale gives its copies back first
+        used = {lot.id: [lot.used - lot.never_came, lot.never_came] for lot in lots.values()}
+        for sign, group in ((-1, previous.values()), (1, tx.lines)):  # an edited sale gives its copies back first
             for line in group:
                 for source in line.sources:
-                    if source.lot in free:
-                        free[source.lot] += sign * source.quantity
+                    if source.lot in used:
+                        used[source.lot][line.reason in NEVER_ARRIVED] += sign * source.quantity
         oldest_first = sorted(lots.values(), key=lambda l: (l.date, l.seq, l.order))
         for line, given in open_lines:
-            wanted = line.quantity - (given.unknown_quantity or 0)
+            wanted, waiting = line.quantity - (given.unknown_quantity or 0), []
+            lost = line.reason in NEVER_ARRIVED
             for lot in oldest_first:
-                take = min(wanted, free[lot.id])
-                if take > 0 and lot.date <= tx.date and line.item.accepts(lot.item):
+                if lot.date > tx.date or not line.item.accepts(lot.item):
+                    continue
+                taken, never = used[lot.id]
+                left = lot.quantity - taken - never
+                on_hand = lot.quantity - taken - max(never, lot.announced)
+                take = min(wanted, left if lost else on_hand)
+                if take > 0:
                     line.sources.append(Source(lot=lot.id, quantity=take))
-                    free[lot.id] -= take
+                    used[lot.id][lost] += take
                     wanted -= take
+                if not lost and left > on_hand:
+                    waiting.append((lot, left - max(on_hand, 0)))
             if wanted <= 0:
                 continue
             name = line.item.label or line.item.key
+            if waiting:
+                raise ConflictError(f"{name}: only {line.quantity - wanted} of {line.quantity} copies have arrived, "
+                                    f"{sum(count for _, count in waiting)} are still on their way; confirm first that they arrived",
+                                    waiting[0][0].transaction_id)
             if tx.type != "sell":
                 raise LedgerError([f"{name}: only {line.quantity - wanted} of {line.quantity} copies have a purchase "
                                    "record on that date"])

@@ -1,4 +1,4 @@
-"""Reads the text of one PDF in a process of its own. Started by ``pdf.py``, never imported.
+"""Reads the text of one PDF in a process of its own. Started by ``pdf.py``, in the packaged app through ``main.py``.
 
 A PDF can be built to use endless time or memory. Here that ends this process, not the app.
 Reads the file from standard input; answers with one JSON object.
@@ -12,6 +12,24 @@ import threading
 import time
 
 EXIT_MEMORY = 70
+EXIT_TIME = 71
+
+
+def _limit_time(seconds: float) -> None:
+    """``pdf.py`` stops this process in time, but only while the app itself is alive."""
+    try:
+        import resource
+
+        whole = max(1, int(seconds) + 1)
+        resource.setrlimit(resource.RLIMIT_CPU, (whole, whole))
+    except (ImportError, ValueError, OSError):
+        pass
+
+    def watch() -> None:
+        time.sleep(seconds)
+        os._exit(EXIT_TIME)
+
+    threading.Thread(target=watch, daemon=True).start()
 
 
 def _limit_memory(limit: int) -> None:
@@ -34,7 +52,8 @@ def _limit_memory(limit: int) -> None:
     threading.Thread(target=watch, daemon=True).start()
 
 
-def main(max_pages: int, max_chars: int, max_memory: int) -> dict:
+def main(max_pages: int, max_chars: int, max_memory: int, max_seconds: float) -> dict:
+    _limit_time(max_seconds)
     _limit_memory(max_memory)
     import logging
 
@@ -64,6 +83,11 @@ def main(max_pages: int, max_chars: int, max_memory: int) -> dict:
         return {"error": "broken", "detail": type(exc).__name__}
 
 
-if __name__ == "__main__":
-    answer = main(*(int(value) for value in sys.argv[1:4]))
+def run(arguments: list) -> None:
+    answer = main(*(int(value) for value in arguments[:3]), float(arguments[3]))
     sys.stdout.buffer.write(json.dumps(answer).encode("ascii"))
+    sys.stdout.buffer.flush()
+
+
+if __name__ == "__main__":
+    run(sys.argv[1:])

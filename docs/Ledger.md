@@ -54,7 +54,7 @@ A **lot** is the copies of one purchase line, or one card pulled from a product.
 
 ## Sealed products
 
-A product has a type, set codes, packs per box, cards per pack, cards every copy contains (`fixed_cards` as a list or `fixed_count`), or for a case the boxes inside. Values come from the catalog, from the owner (asked once) or from the type itself (a booster pack is one pack); `origin` says which. Nothing is assumed silently: opening a product with missing values is refused with the list of what to enter, unless `allow_unknown` is set. Stock and state (sealed, opening, opened, sold) are read from the ledger. Ordered copies on their way (`expected`) are listed apart: they do not count as owned, are not in the stock's cost, and cannot be opened before they are confirmed as received.
+A product has a type, set codes, packs per box, cards per pack, cards every copy contains (`fixed_cards` as a list or `fixed_count`), or for a case the boxes inside. Values come from the catalog, from the owner (asked once) or from the type itself (a booster pack is one pack); `origin` says which. Nothing is assumed silently: opening a product with missing values is refused with the list of what to enter, unless `allow_unknown` is set. Stock and state (sealed, opening, opened, sold) are read from the ledger. Ordered copies on their way (`expected`) are listed apart: they do not count as owned, are not in the stock's cost, and cannot be opened, sold, lost or given away before they are confirmed as received. `missing`, `not_sent` and `cancelled` take copies on their way first; those are then no longer expected.
 
 ## Which product does a scanned card belong to?
 

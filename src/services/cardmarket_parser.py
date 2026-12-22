@@ -2,7 +2,7 @@ import re
 import io
 import logging
 from typing import List, Dict, Optional, Any, Tuple
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from src.core.constants import RARITY_ABBREVIATIONS
 
@@ -82,12 +82,43 @@ class OrderMeta:
     fees: Optional[float] = None  # trustee service / payment fees
     total: Optional[float] = None
     currency: str = "EUR"
+    # The same as printed, for readers that must not guess: "03/11/2026", "1.000 EUR".
+    date_text: str = ""
+    amount_texts: Dict[str, List[str]] = field(default_factory=dict)  # articles, shipping, fees, total
 
 
 _META_ID = re.compile(r'(?:Order|Bestellung|Shipment|Sendung)\s*(?:ID|Nr\.?|number|#)?\s*[:#]?\s*#?\s*(\d{5,})', re.IGNORECASE)
 _META_SELLER = re.compile(r'^(?:Seller|Verk(?:ä|ae)ufer)\s*:?\s+(.+?)\s*$', re.IGNORECASE)
-_META_DATE_LABELLED = re.compile(r'(?:Date|Datum|Paid|Bezahlt|Bought|Gekauft)\s*(?:on|am)?\s*:?\s*(\d{1,2})[./](\d{1,2})[./](\d{4})', re.IGNORECASE)
-_META_DATE_ISO = re.compile(r'(?:Date|Datum|Paid|Bezahlt)\s*:?\s*(\d{4})-(\d{2})-(\d{2})', re.IGNORECASE)
+_META_DATE_LABELLED = re.compile(r'\b(?:Date|Datum|Paid|Bezahlt|Bought|Gekauft)\s*(?:on|am)?\s*:?\s*(\d{1,2})[./](\d{1,2})[./](\d{4})', re.IGNORECASE)
+_META_DATE_ISO = re.compile(r'\b(?:Date|Datum|Paid|Bezahlt)\s*:?\s*(\d{4})-(\d{2})-(\d{2})', re.IGNORECASE)
+_META_DATE_TEXT = re.compile(r'\b(?:Date|Datum|Paid|Bezahlt|Bought|Gekauft)\s*(?:on|am)?\s*:?\s*(\d+[-./]\s?\d+[-./]\s?\d+)', re.IGNORECASE)
+_HEAD_LABELS = (
+    ("articles", ("article value", "merchandise value", "artikelwert", "warenwert")),
+    ("shipping", ("shipping", "versand")),
+    ("fees", ("trustee service", "treuhandservice", "fees", "gebühren")),
+    ("total", ("total", "gesamt")),
+)
+_MONEY = r"(?:EUR|USD|GBP|CHF|JPY|PLN|CZK|SEK|DKK|NOK|CAD|AUD|€|\$|£|¥)"
+_HEAD_AMOUNT = re.compile(rf"(?:{_MONEY}\s*-?\d[\d.,' ]*|-?\s*\d[\d.,' ]*{_MONEY}|\d[\d.' ]*,\d\d|\d[\d,' ]*\.\d\d)$", re.IGNORECASE)
+
+
+def _head_amount(line: str) -> Optional[Tuple[str, str]]:
+    """(what, amount as printed) of a line in the head or foot of an order; ``None`` if it names no amount."""
+    line = " ".join(line.split())
+    for name, labels in _HEAD_LABELS:
+        label = next((one for one in labels if line.lower().startswith(one)), None)
+        if label is not None:
+            rest = line[len(label):].rsplit(":", 1)[-1].strip()
+            found = _HEAD_AMOUNT.search(rest)
+            if found is None:
+                money = re.search(rf"\d\s*{_MONEY}|{_MONEY}\s*\d|^-?[\d.,' ]+$", rest, re.IGNORECASE)
+                return (name, rest) if money else None
+            text = found.group().strip()
+            # "Zone 1 234,00 EUR": the 1 may belong to either; the whole text then says that it is unclear.
+            return name, rest if text != rest and re.search(r"\d[ ']\d", text) else text
+    return None
+
+
 _META_AMOUNT = re.compile(r'([\d.,]+\s*(?:EUR|USD|GBP|CHF|€|\$))', re.IGNORECASE)
 
 
@@ -114,6 +145,12 @@ def parse_order_meta(text: str) -> OrderMeta:
                 m = _META_DATE_ISO.search(line)
                 if m:
                     meta.order_date = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+        if not meta.date_text:
+            m = _META_DATE_TEXT.search(line)
+            meta.date_text = m.group(1) if m else ""
+        printed = _head_amount(line)
+        if printed:
+            meta.amount_texts.setdefault(printed[0], []).append(printed[1])
         amount = _META_AMOUNT.search(line)
         if not amount:
             continue
@@ -139,8 +176,18 @@ _PRICE_TAIL = r"([\d,.]+\s*(?:EUR|USD|GBP|CHF|€|\$))$"
 _ARTICLE = re.compile(r"^(\d+)x?\s+(.+?)\s+(EN|DE|FR|IT|ES|PT|JP|KR|AE|CN|TC|SC)\s+([A-Z0-9]{2,6})(?:\s+(.+?))?\s+" + _PRICE_TAIL)
 _ARTICLE_PLAIN = re.compile(r"^(\d+)x?\s+(.+?)\s+" + _PRICE_TAIL)
 _MAX_LINE = 600  # longer lines are no articles, and matching them would take long
+_LANGUAGES = "EN|DE|FR|IT|ES|PT|JP|KR|AE|CN|TC|SC"
+# "2 Test Mage": the next article, not the rest of this one ("002 EN NM ..." or "3,00 EUR" would be).
+_STARTS_ARTICLE = re.compile(rf"\d{{1,6}}x?\s+(?!(?:{_LANGUAGES})\s)(?!{_MONEY}$)\S")
+_THOUSANDS = re.compile(r"(\d{1,3}(?: \d{3})*) (\d{3}(?:[.,]\d+)?\s*" + _MONEY + ")$")
 _ORDER_SUMMARY = ("artikelwert", "warenwert", "versand", "gesamt", "treuhandservice", "inhalt", "zwischensumme",
                   "seite ", "unbezahlt", "bezahlt")
+
+
+def _printed_price(line: str, price: str) -> str:
+    """"... 1 000,00 EUR": the 1 can be part of the price or of the words before it, so both are kept."""
+    found = _THOUSANDS.search(line)
+    return found.group() if found else price
 
 
 def section_kind(header: str) -> Optional[str]:
@@ -276,7 +323,7 @@ class CardmarketParser:
             card = CardmarketParser.parse_card_line(line)
             return None if card is None else OrderLine(
                 "card", section, line, card, card.quantity, card.name, card.language, card.set_prefix, card.comment,
-                card.purchase_price, card.currency, " ".join(line.split()[-2:]))
+                card.purchase_price, card.currency, _printed_price(line, " ".join(line.split()[-2:])))
         match = _ARTICLE.match(line)
         if match:
             quantity, name, language, code, comment, price = match.groups()
@@ -288,12 +335,14 @@ class CardmarketParser:
         amount, currency = _parse_cm_price(price)
         if amount is None:
             return None
-        return OrderLine(kind, section, line, None, int(quantity), name, language, code, comment, amount, currency, price)
+        return OrderLine(kind, section, line, None, int(quantity), name, language, code, comment, amount, currency,
+                         _printed_price(line, price))
 
     @staticmethod
     def parse_order(text: str) -> List[OrderLine]:
         """Every article of an order document: cards, sealed products, accessories, and what could
-        not be read. A line wrapped by the document is put together."""
+        not be read. A line wrapped by the document is put together. Lines that are neither an
+        article nor a known part of the head or foot are ``text``."""
         out: List[OrderLine] = []
         section, kind = "", None
         lines = [" ".join(raw.split()) for raw in text.splitlines()]
@@ -305,15 +354,19 @@ class CardmarketParser:
                 continue
             if line.endswith(":") and not line[0].isdigit():
                 section, kind = line[:-1].strip(), section_kind(line)
+                if kind is None:
+                    out.append(OrderLine("text", "", line[:_MAX_LINE]))
                 continue
             lowered = line.lower()
             if any(lowered.startswith(p.lower()) for p in CardmarketParser.SUMMARY_LINE_PREFIXES + _ORDER_SUMMARY):
+                if any(lowered.startswith(label) for _, labels in _HEAD_LABELS for label in labels) and _head_amount(line) is None:
+                    out.append(OrderLine("text", section, line[:_MAX_LINE]))
                 continue
             article = CardmarketParser._article(line, section, kind or "sealed")
             if article is None and kind is not None:
                 for extra in (1, 2):
                     part = lines[index:index + extra]
-                    if len(part) < extra or not part[-1] or part[-1].endswith(":") \
+                    if len(part) < extra or not part[-1] or part[-1].endswith(":") or _STARTS_ARTICLE.match(part[-1]) \
                             or CardmarketParser._article(part[-1], section, kind):
                         break
                     joined = CardmarketParser._article(" ".join([line, *part]), section, kind)
@@ -324,7 +377,10 @@ class CardmarketParser:
                 out.append(article)
             elif article is not None:  # outside every known section
                 out.append(OrderLine("unread", section, line))
-            elif kind is not None:
+            elif kind is None:
+                if not (_META_ID.search(line) or _META_SELLER.match(line) or _META_DATE_TEXT.search(line)):
+                    out.append(OrderLine("text", section, line[:_MAX_LINE]))
+            else:
                 looks = line[0].isdigit() or re.search(_PRICE_TAIL, line)
                 out.append(OrderLine("unread" if looks else "text", section, line[:_MAX_LINE]))
         return out

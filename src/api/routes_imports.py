@@ -96,6 +96,7 @@ class OrderOut(BaseModel):
     stated_total: Optional[str]
     adds_up: Optional[bool]  # null: the document states no totals
     difference: Optional[str]  # stated minus calculated
+    unclear: List[str]  # shipping or fees that are printed but not readable for certain; enter them
     duplicate_of: Optional[str]  # a purchase with this reference exists already
 
 
@@ -114,7 +115,8 @@ class SavesOut(BaseModel):
     new_products: int
     new_storages: int
     purchase: bool
-    open_rows: int  # rows without a decision; they are not saved
+    open_rows: int  # rows without a decision; an order cannot be saved before they are matched or left out
+    left_out: int  # rows you left out; show them before saving: GET .../rows?left_out=true
 
 
 class MoneyOut(BaseModel):
@@ -179,7 +181,7 @@ class ImportOut(ImportHead):
                 platform=order.platform, reference=order.reference, seller=order.seller, date=order.date, currency=order.currency,
                 fx_rate=order.fx_rate, shipping=text(order.shipping), fees=text(order.fees),
                 stated_articles=text(order.stated_articles), stated_total=text(order.stated_total), adds_up=money.adds_up,
-                difference=text(money.difference), duplicate_of=plan.duplicate_of),
+                difference=text(money.difference), unclear=order.unclear, duplicate_of=plan.duplicate_of),
             saves=SavesOut.model_validate(plan.saves),
             money=MoneyOut(currency=order.currency, articles=text(money.articles), extras=text(money.extras), total=text(money.total),
                            left_out=text(money.left_out), not_received=text(money.not_received), refunded=text(money.refunded),
@@ -372,14 +374,15 @@ async def delete_import(import_id: str) -> None:
 @router.get("/imports/{import_id}/rows", response_model=RowList)
 async def list_rows(import_id: str, q: Optional[str] = Query(None, max_length=200), status: Optional[List[Status]] = Query(None),
                     kind: Optional[List[RowKind]] = Query(None), set: Optional[str] = None, rarity: Optional[str] = None,
-                    storage: Optional[str] = None, noted: Optional[bool] = None, edited: Optional[bool] = None,
+                    storage: Optional[str] = None, noted: Optional[bool] = None, edited: Optional[bool] = None, left_out: Optional[bool] = None,
                     sort: Literal["position", "name", "set", "quantity", "price", "status"] = "position",
                     direction: Literal["asc", "desc"] = "asc", limit: int = Query(100, ge=1, le=500),
                     offset: int = Query(0, ge=0)) -> RowList:
     """Every line of the source. ``q``: words that must all occur, also in the original text."""
     def work() -> RowList:
         page = drafts.import_draft_service.rows(
-            import_id, RowFilter(q=q, status=status, kind=kind, set=set, rarity=rarity, storage=storage, noted=noted, edited=edited),
+            import_id, RowFilter(q=q, status=status, kind=kind, set=set, rarity=rarity, storage=storage, noted=noted, edited=edited,
+                                 left_out=left_out),
             sort=sort, descending=direction == "desc", limit=limit, offset=offset)
         return RowList(revision=page.revision, base=page.base, total=page.total, facets=page.facets,
                        rows=[RowOut.of(row, page.currency) for row in page.rows])

@@ -493,3 +493,65 @@ def test_taking_back_every_step_ends_empty(world):
     for _ in range(7):
         world.ledger.undo()
     assert world.ledger.journal.records == {}
+
+
+# --------------------------------------------------------------------------- copies on their way
+
+
+def test_copies_on_their_way_cannot_be_sold_or_lost(world):
+    ledger = world.ledger
+    bought = ledger.record(tx("buy", line(quantity=3, amount="30.00", expected=2))).result["id"]
+    for quantity in (2, 3):
+        with pytest.raises(ConflictError, match=f"only 1 of {quantity} copies have arrived, 2 are still on their way"):
+            ledger.record(tx("sell", line(quantity=quantity, amount="50.00"), date="2026-12-21"))
+    with pytest.raises(ConflictError, match="confirm first"):
+        ledger.record(tx("adjust", line(quantity=2, reason="lost"), date="2026-12-21"))
+    with pytest.raises(LedgerError, match="only 1 of 3 from 2026-12-01 arrived"):  # also with the purchase named
+        ledger.record(tx("sell", line(quantity=2, amount="50.00", sources=[{"lot": f"{bought}:1", "quantity": 2}]), date="2026-12-21"))
+    ledger.record(tx("sell", line(quantity=1, amount="20.00"), date="2026-12-21"))
+    ledger.record(tx("adjust", line(quantity=1, reason="missing"), date="2026-12-21"))  # one that was on its way
+    lot = ledger.lots()[0]
+    assert (lot.on_hand, lot.expected, lot.remaining) == (0, 1, 1)
+    ledger.receive(bought)
+    sale = ledger.record(tx("sell", line(quantity=1, amount="20.00"), date="2026-12-21"))
+    assert not sale.warnings
+    ledger.undo()
+    ledger.record(tx("sell", line(quantity=1, amount="20.00"), date="2026-12-21"))
+    balance = ledger.book().balance()
+    assert (balance["sold"], balance["lost"], balance["in_stock"], balance["on_the_way"], balance["difference"]) == (2000, 1000, 0, 0, 0)
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_copies_on_their_way_in_random_order(world, seed):
+    ledger, pick = world.ledger, random.Random(seed)
+    total = pick.randint(1, 8)
+    way = pick.randint(0, total)
+    hand = total - way
+    bought = ledger.record(tx("buy", line(quantity=total, amount="10.00", expected=way))).result["id"]
+    for _ in range(25):
+        what, count, before = pick.choice(["sell", "lost", "missing", "receive", "undo"]), pick.randint(1, 3), (hand, way)
+        if what == "receive":
+            fits = count <= way
+            action = lambda: ledger.receive(bought, {"1": count})  # noqa: E731
+            after = (hand + count, way - count)
+        elif what == "missing":
+            fits, gone = count <= hand + way, min(count, way)
+            action = lambda: ledger.record(tx("adjust", line(quantity=count, reason="missing")))  # noqa: E731
+            after = (hand - (count - gone), way - gone)
+        else:
+            fits = count <= hand
+            data = tx("sell", line(quantity=count, amount="1.00", unknown_quantity=0)) if what != "lost" else \
+                tx("adjust", line(quantity=count, reason="lost"))
+            action = lambda: ledger.record(data)  # noqa: E731
+            after = (hand - count, way)
+        if fits:
+            action()
+            hand, way = after
+            if what == "undo":
+                ledger.undo()
+                hand, way = before
+        else:
+            with pytest.raises((ConflictError, LedgerError)):
+                action()
+        lot, balance = ledger.lots()[0], ledger.book().balance()
+        assert (lot.on_hand, lot.expected, balance["difference"]) == (hand, way, 0), what

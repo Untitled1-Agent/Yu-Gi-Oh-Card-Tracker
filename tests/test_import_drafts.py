@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 from types import SimpleNamespace
@@ -19,7 +20,9 @@ from src.core.persistence import PersistenceManager
 from src.services.import_drafts import pdf, reader
 from src.services.import_drafts import service as drafts
 from src.services.import_drafts.service import DraftChange, ImportDraftService, OptionsInput, RowChange, RowFilter
+from src.services.importers.resolver import VariantResolver
 from src.services.ledger.service import ConflictError, NotFoundError
+from src.services.sealed.products import ProductInput
 from tests.ledger_helpers import tx, world  # noqa: F401
 from tests.test_import_tools_ui_redesign import _StubYgoService
 from tests.test_ledger_api import api  # noqa: F401
@@ -198,7 +201,7 @@ def test_lines_that_cannot_be_read_stay_visible_and_can_be_decided(imports):
     view = read(imports, text + "Thanks for buying\n")
     unread = [p for p in view.plan.rows if p.status == "unread"]
     assert [p.row.source_text for p in unread] == ["1 Broken line without a price", "1 Test Comic 2,00 EUR"]
-    assert view.draft.ignored_lines == ["Thanks for buying"] and view.plan.money.adds_up is False
+    assert view.draft.ignored_lines == ["Comics:", "Thanks for buying"] and view.plan.money.adds_up is False
     view = fix(imports, view, unread[1].row.id, kind="accessory", name="Test Comic", quantity=1, unit_amount="2.00")
     view = fix(imports, view, unread[0].row.id, printing={"card_id": 1004, "variant_id": "v1004-0"}, quantity=1)
     row = view.draft.rows[unread[0].row.id - 1]
@@ -233,6 +236,74 @@ def test_a_match_that_contradicts_the_document_is_only_offered(imports, line, re
 def test_name_and_number_of_different_cards(imports):
     row = read(imports, "name,card_id\nTest Dragon,1004\n").plan.rows[0]
     assert "name says Test Dragon, the number says Lonely Knight" in row.reason
+
+
+@pytest.mark.parametrize("line, said", [
+    ("1 Test Dragon 001 EN NM TDE R 1,00 EUR", "Rare"),  # only Ultra Rare is known: "Rare" is part of it
+    ("1 Lonely Knight 004 EN NM TLK UR 1,00 EUR", "Ultra Rare"),
+])
+def test_another_rarity_is_only_offered(imports, line, said):
+    row = read(imports, f"Yugioh Singles:\n{line}\n").plan.rows[0]
+    assert (row.status, row.row.printing) == ("needs_decision", None) and row.row.alternatives
+    assert f"rarity '{said}'" in row.reason and "not known for this card number" in row.reason
+
+
+def test_similar_rarities_in_a_csv_file(imports):
+    cards = [*CARDS, sample(1005, "Test Spirit", [("EN005", "Quarter Century Secret Rare", 1005)]),
+             sample(1006, "Test Twin", [("EN006", "Ultra Rare", 1006), ("EN006", "Super Rare", 1006), ("EN006", "Common", 1006)]),
+             sample(1007, "Test Collector", [("EN007", "Collector's Rare", 1007), ("EN007", "Rare", 1007)])]
+    imports.resolver = VariantResolver(_StubYgoService(cards))
+    text = ("name,set_code,rarity\nTest Spirit,TDE-EN005,Secret Rare\nTest Dragon,TDE-EN001,Rare\nTest Twin,TDE-EN006,Rare\n"
+            "Test Spirit,TDE-EN005,QCSCR\nTest Dragon,TDE-EN001,UR\nTest Collector,TDE-EN007,Collector's Rare\nTest Collector,TDE-EN007,rare\n")
+    rows = read(imports, text, "a.csv").plan.rows
+    assert [p.status for p in rows] == ["needs_decision"] * 3 + ["new"] * 4, [p.reason for p in rows]
+    assert [p.row.printing.rarity for p in rows[3:]] == ["Quarter Century Secret Rare", "Ultra Rare", "Collector's Rare", "Rare"]
+    assert {a.rarity for a in rows[2].row.alternatives} == {"Ultra Rare", "Super Rare", "Common"}  # none is hidden
+
+
+# --------------------------------------------------------------------------- the head of an order
+
+
+@pytest.mark.parametrize("old, new, warning, blocked", [
+    ("Shipping: 4,90 EUR", "Shipping: 1.000 EUR", "Shipping: The price '1.000 EUR' can be read in two ways", "Enter the shipping"),
+    ("Shipping: 4,90 EUR", "Shipping: 5,00 USD", "Shipping: The price '5,00 USD' is not in EUR", "Enter the shipping"),
+    ("Shipping: 4,90 EUR", "Shipping: 1.000", "can be read in two ways", "Enter the shipping"),
+    ("Shipping: 4,90 EUR", "Shipping: 4,90 EUR\nTrustee Service: 1.500 EUR", "Fees: The price '1.500 EUR'", "Enter the fees"),
+    ("Paid on: 03.11.2026", "Paid on: 03/11/2026", "Date of the order: The date '03/11/2026' can be read in two ways", "Enter the date"),
+    ("Paid on: 03.11.2026", "Paid on: 31.13.2026", "The date '31.13.2026' could not be read", "Enter the date"),
+])
+def test_what_is_not_certain_in_the_head_stays_open(imports, old, new, warning, blocked):
+    only = "\n".join(l for l in ORDER.splitlines() if not l.startswith(("1 Test Mage", "1 Unknown", "3 Test Def")))
+    view = read(imports, only.replace(old, new))
+    assert warning in " ".join(view.plan.warnings) and view.plan.block_reason.startswith(blocked)
+    fixed = imports.change(view.draft.id, DraftChange(order={"shipping": "4.90", "fees": "0", "date": "2026-11-03"}))
+    assert fixed.plan.block_reason is None and fixed.draft.order.shipping == 490
+
+
+def test_the_day_of_payment_is_not_the_day_it_was_unpaid(imports):
+    order = read(imports, ORDER.replace("Paid on: 03.11.2026", "Unpaid: 01.11.2026 10:00\nPaid: 05.11.2026 11:00")).draft.order
+    assert order.date == "2026-11-05"
+    assert read(imports, ORDER.replace("Paid on: 03.11.2026", "Paid on: 2026-11-03")).draft.order.date == "2026-11-03"
+
+
+def test_an_order_in_another_currency(imports):
+    order = read(imports, ORDER.replace("EUR", "GBP")).draft.order
+    assert (order.currency, order.shipping, order.stated_total, order.unclear) == ("GBP", 490, 16400, [])
+
+
+def test_articles_are_not_joined_and_large_prices_not_cut(imports):
+    text = "Yugioh Singles:\n1 Test Dragon\n2 Test Mage\n002 EN NM TDE UR 3,00 EUR\n"
+    rows = read(imports, text).plan.rows
+    assert [(p.row.source_text, p.status) for p in rows] == [("1 Test Dragon", "unread"), ("2 Test Mage 002 EN NM TDE UR 3,00 EUR", "new")]
+    view = read(imports, "Yugioh Boosters:\n1 Test Box EN TDE 1 000,00 EUR\nArticle Value: 1 000,00 EUR\nShipping: 0,00 EUR\nTotal: 1 000,00 EUR\n")
+    row = view.plan.rows[0].row
+    assert row.unit_amount is None and "1 000,00 EUR" in row.notes[0] and view.plan.money.adds_up is False
+    assert view.draft.order.stated_articles == 100000
+
+
+def test_every_line_that_is_no_article_is_listed(imports):
+    view = read(imports, "Hello\nYour shop\n" + ORDER + "Contact:\nWrite to us\n")
+    assert view.draft.ignored_lines == ["Hello", "Your shop", "Contact:", "Write to us"]
 
 
 # --------------------------------------------------------------------------- CSV
@@ -318,6 +389,59 @@ def test_replace_subtract_and_prices(imports):
     assert (view.plan.saves.prices, view.plan.saves.copies, view.plan.rows[0].reason) == (1, 0, "Sets the price of 4 copies in Box.")
 
 
+def change_stack(imports, card=0, entry=0, **values):
+    collection = imports.store.load_collection("main.json")
+    for name, value in values.items():
+        setattr(collection.cards[card].variants[0].entries[entry], name, value)
+    imports.store.save_collection(collection, "main.json")
+
+
+def test_the_result_changes_with_every_stack_that_saving_touches(imports):
+    collection = imports.store.load_collection("main.json")
+    collection.cards[0].variants[0].entries.append(CollectionEntry(quantity=2, condition="Good", purchase_price=1.0))
+    imports.store.save_collection(collection, "main.json")
+    seen = mode_view(imports, "replace", n=3)
+    change_stack(imports, entry=1, condition="Played")  # the same number of copies, but others
+    now = imports.get(seen.draft.id).plan
+    assert (now.copies_before, now.saves) == (seen.plan.copies_before, seen.plan.saves) and now.base != seen.plan.base
+
+    change_stack(imports, purchase_price=5.0)
+    seen = mode_view(imports, "prices_only", n=1, overwrite_prices=True)
+    change_stack(imports, purchase_price=777.0)
+    assert imports.get(seen.draft.id).plan.base != seen.plan.base
+
+
+def test_the_result_changes_with_the_contents_of_a_product(imports):
+    product = imports.world.product("Test Defenders Booster Box", packs=3)
+    seen = read(imports, ORDER)
+    imports.world.products.update(product, ProductInput(name="Test Defenders Booster Box", type="booster_box", set_codes=["TDE"], packs_per_box=4))
+    assert imports.get(seen.draft.id).plan.base != seen.plan.base
+
+
+def test_one_stack_has_one_result(imports):
+    line = "Test Dragon,TDE-EN001,2,1st,Box,{}"
+    view = mode_view(imports, "replace", f"{line.format(2)}\n{line.format(2)}")
+    assert [(p.status, p.before, p.after, p.reason) for p in view.plan.rows] == [("skipped", 4, 4, "Stays as it is. 2 rows together.")] * 2
+    view = fix(imports, view, 1, exclude=True)
+    assert view.plan.rows[0].reason == "Left out by you; 2 copies in Box will be removed."
+    assert (view.plan.rows[1].reason, view.plan.saves.removed) == ("4 becomes 2 in Box.", 2)
+    view = fix(imports, view, 2, exclude=True)
+    assert [p.reason for p in view.plan.rows] == ["Left out by you; 4 copies in Box will be removed."] * 2 and view.plan.saves.removed == 4
+
+    view = mode_view(imports, "prices_only", f"{line.format(2)}\n{line.format(9)}")
+    assert [p.status for p in view.plan.rows] == ["needs_decision"] * 2 and "different prices" in view.plan.rows[0].reason
+    view = fix(imports, view, 2, exclude=True)
+    assert (view.plan.rows[0].status, view.plan.saves.prices, view.plan.saves.open_rows) == ("changes", 1, 0)
+
+
+def test_an_order_waits_for_every_open_row(imports):
+    view = read(imports, ORDER)
+    assert view.plan.block_reason == "Decide the 3 open rows first: match them or leave them out."
+    view = imports.change_rows(view.draft.id, RowChange(exclude=True), wanted=RowFilter(status=["needs_decision"]))
+    assert (view.plan.block_reason, view.plan.saves.left_out, view.plan.saves.open_rows) == (None, 3, 0)
+    assert [p.row.id for p in imports.rows(view.draft.id, RowFilter(left_out=True)).rows] == [2, 3, 4]
+
+
 def test_replacing_waits_for_open_rows(imports):
     view = mode_view(imports, "replace", "Test Mage,TDE-EN002,{n},,Box,1")
     assert view.plan.rows[0].status == "needs_decision" and "Decide the open rows first" in view.plan.block_reason
@@ -396,6 +520,14 @@ def test_the_currency_can_be_corrected(imports):
         imports.change(view.draft.id, DraftChange(order={"currency": "JPY"}))
 
 
+def test_a_rate_belongs_to_its_currency(imports):
+    draft_id = read(imports, ORDER).draft.id
+    imports.change(draft_id, DraftChange(order={"currency": "USD", "fx_rate": "0.9"}))
+    assert imports.change(draft_id, DraftChange(order={"seller": "Other"})).draft.order.fx_rate == "0.9"
+    assert imports.change(draft_id, DraftChange(order={"currency": "GBP"})).draft.order.fx_rate is None
+    assert imports.change(draft_id, DraftChange(order={"currency": "USD", "fx_rate": "0.8"})).draft.order.fx_rate == "0.8"
+
+
 def test_backup_files_keep_storages_and_say_what_was_rounded(imports):
     cards = [{"card_id": 1004, "name": "Lonely Knight", "variants": [{"set_code": "TLK-EN004", "rarity": "Rare", "entries": [
         {"quantity": 2, "purchase_price": 3.3333, "market_value": 0, "storage_location": "Shelf"}]}]}]
@@ -444,6 +576,60 @@ def test_a_pdf_that_takes_too_long_or_too_much_memory_is_stopped(imports, monkey
         monkeypatch.setattr(pdf, "MAX_MEMORY", 5 * 1024 * 1024)
         with pytest.raises(reader.UnreadableSource, match="memory; it was stopped"):
             read(imports, make_pdf(["x"]), "a.pdf")
+
+
+def test_the_pdf_reader_ends_by_itself(tmp_path):
+    """Its own limit counts when the app that would stop it is gone."""
+    limits = [str(pdf.MAX_PAGES), str(pdf.MAX_CHARS), str(pdf.MAX_MEMORY), "1"]
+    child = subprocess.Popen([sys.executable, "-I", pdf._CHILD, *limits], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    try:
+        assert child.wait(timeout=60) in pdf._EXIT_TIME  # it still waits for its input
+    finally:
+        child.kill()
+        child.stdin.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses a shell script in place of the packaged app")
+def test_the_packaged_app_reads_a_pdf_by_starting_itself(imports, tmp_path, monkeypatch):
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    app, log = tmp_path / "OpenYuGi", tmp_path / "imported"
+    app.write_text(f'#!/bin/sh\nexec "{sys.executable}" -X importtime "{root}/main.py" "$@" 2>"{log}"\n')
+    app.chmod(0o755)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(app))
+    assert len(read(imports, make_pdf(ORDER.splitlines()), "a.pdf").plan.rows) == 5
+    assert "pypdf" in log.read_text() and "nicegui" not in log.read_text()  # handled before the app itself is loaded
+
+
+def test_half_characters_in_a_pdf_can_be_stored(imports, monkeypatch):
+    answer = json.dumps({"text": ORDER.replace("Fictional", "Fic\ud800tional"), "empty": []}).encode()
+    monkeypatch.setattr(pdf.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout=answer))
+    view = read(imports, b"%PDF-", "a.pdf")
+    assert view.draft.order.seller == "Fic\ufffdtional Cards" and imports.list()[0].id == view.draft.id
+
+
+def test_a_draft_that_cannot_be_saved_leaves_nothing_behind(imports, monkeypatch):
+    def full(draft):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(imports, "_save", full)
+    with pytest.raises(OSError):
+        read(imports, ORDER)
+    assert [n for n in os.listdir(imports.directory) if n.startswith("imp-")] == []
+    left = os.path.join(imports.directory, "imp-0123456789ab")
+    os.makedirs(left)
+    open(os.path.join(left, "source.bin"), "wb").close()
+    fresh = ImportDraftService(imports.directory, ledger=imports.ledger, store=imports.store, catalog=_StubYgoService(CARDS))
+    kept = read(fresh, ORDER).draft.id  # from a run that was stopped: removed at the first use
+    assert [n for n in os.listdir(imports.directory) if n.startswith("imp-")] == [kept]
+
+
+def test_too_many_rows_are_refused_before_matching(imports, monkeypatch):
+    monkeypatch.setattr(reader, "MAX_ROWS", 3)
+    monkeypatch.setattr(reader, "_match", lambda *a: pytest.fail("rows were matched first"))
+    for text, name in (("name,quantity\n" + "Test Dragon,1\n" * 4, "a.csv"), ("1 Test Dragon\n" * 4, ""), (ORDER, "")):
+        with pytest.raises(reader.UnreadableSource, match="more than 3 rows"):
+            read(imports, text, name)
 
 
 def test_absurd_quantities_are_asked_about(imports):

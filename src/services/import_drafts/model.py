@@ -84,6 +84,7 @@ class Order(_Stored):
     fx_rate: Optional[str] = None
     shipping: int = 0
     fees: int = 0
+    unclear: List[Literal["shipping", "fees"]] = Field(default_factory=list)  # printed, but not readable for certain
     stated_articles: Optional[int] = None
     stated_total: Optional[int] = None
 
