@@ -51,12 +51,16 @@ class ValueJob:
             return False
         if not self.book.archive.days("cardmarket") and not self.book.archive.days("tcgplayer"):
             return False  # nothing collected yet
-        return (read_json(self.state_path) or {}).get("signature") != self.signature() or not self.totals.written_today()
+        return not self._built(self.signature()) or not self.totals.written_today()
+
+    def _built(self, signature: str) -> bool:
+        return ((read_json(self.state_path) or {}).get("signature") == signature
+                and os.path.exists(self.book.current_path) and os.path.exists(self.book.links_path))
 
     async def run(self, progress: Callable[[str], None] = lambda _: None) -> Dict[str, Any]:
         signature = await io_bound(self.signature)
         result: Dict[str, Any] = {}
-        if (await io_bound(read_json, self.state_path) or {}).get("signature") != signature or not os.path.exists(self.book.current_path):
+        if not await io_bound(self._built, signature):
             progress("values of all cards")
             cards = await self.catalog().load_card_database("en")
             owned = await io_bound(collection_refs, self.totals.persistence())

@@ -83,6 +83,7 @@ class Value:
     source: str = "cardmarket"
     raw: Optional[float] = None
     us_market: Optional[float] = None
+    us_date: Optional[str] = None
     rate: Optional[float] = None
 
 
@@ -133,6 +134,10 @@ class PriceBook:
             return None
         except (OSError, EOFError, ValueError) as exc:
             logger.error("%s is damaged and will be built again: %s", path, exc)
+            try:
+                os.remove(path)  # so that the job sees that it is missing
+            except OSError:
+                pass
             return None
 
     def recorded(self) -> Dict[str, Dict[str, Any]]:
@@ -152,6 +157,19 @@ class PriceBook:
             audit.record("price_link", key, "update" if before and link else "create" if link else "delete",
                          before=before, after=links.get(key), summary=summary)
         return before
+
+    def link_key(self, item: Any) -> str:
+        return item.key if isinstance(item, CardRef) else f"sealed:cm-{self.sealed_number(str(item))}"
+
+    def known_product(self, product: int) -> bool:
+        day = max(self.series.days("cardmarket"), default=None)
+        return bool(day and self.series.read("cardmarket", product, day, day))
+
+    def product_values(self, products: Sequence[int], sealed: bool) -> Dict[int, Combined]:
+        """Today's value of single products, to choose between them."""
+        wanted = [Products(Link((i,), market_links.EXACT), sealed=sealed) for i in products]
+        context = self._context(self.today().isoformat(), wanted)
+        return {i: self._market(p, context).price for i, p in zip(products, wanted)}
 
     # building ------------------------------------------------------------
 
@@ -237,6 +255,15 @@ class PriceBook:
                 self._current = (stamp, document)
             return self._current[1]
 
+    def current_file(self, version: str) -> Optional[bytes]:
+        """The compressed document if it is this version."""
+        with self._lock:
+            document = self.current()
+            if document is None or document["version"] != version:
+                return None
+            with open(self.current_path, "rb") as handle:
+                return handle.read()
+
     # daily files ---------------------------------------------------------
 
     def _day(self, source: str, day: str) -> Dict[int, Dict[str, Optional[float]]]:
@@ -258,6 +285,7 @@ class PriceBook:
         """Everything known on one day."""
 
         guide_day: Optional[str]
+        us_day: Optional[str]
         guide: Dict[int, Dict[str, Optional[float]]]
         us: Dict[int, float]
         rate: Optional[float]
@@ -270,7 +298,7 @@ class PriceBook:
         rate = self.archive.rate(us_day or day)
         since = _before(guide_day or day, HISTORY_DAYS)
         if wanted is None:
-            return self.Context(guide_day, self._day("cardmarket", guide_day) if guide_day else {},
+            return self.Context(guide_day, us_day, self._day("cardmarket", guide_day) if guide_day else {},
                                 self._us_day(us_day) if us_day else {}, rate[1] if rate else None,
                                 self.series.trends_since(list(self._link_index()["sealed"]), since))
         products = [p for p in wanted if p]
@@ -291,7 +319,7 @@ class PriceBook:
             for key, days in self.series.read_many("tcgplayer", list(keys), us_day, us_day).items():
                 found[keys[key]] += [d.prices["market"] for d in days if d.prices["market"]]
             us = {product: statistics.median(prices) for product, prices in found.items() if prices}
-        return self.Context(guide_day, guide, us, rate[1] if rate else None, trends)
+        return self.Context(guide_day, us_day, guide, us, rate[1] if rate else None, trends)
 
     # links ---------------------------------------------------------------
 
@@ -359,8 +387,10 @@ class PriceBook:
         guide = context.guide.get(ids[0], {}) if ids else {}
         price = price_rule.combine(guide, sealed=products.sealed, us_eur=us_eur, contents=self._contents(products, context),
                                    history=context.trends.get(ids[0]) if products.sealed and ids else None)
-        return Value(price, context.guide_day if price.state != "none" else None, products.link.confirmed or not ids,
-                     products.link.method if ids else None, raw=guide.get("trend"), us_market=us, rate=context.rate)
+        day = context.us_day if price.state == "converted" else None if price.state == "none" else context.guide_day
+        return Value(price, day, products.link.confirmed or not ids,
+                     products.link.method if ids else None, raw=guide.get("trend"), us_market=us,
+                     us_date=context.us_day if us else None, rate=context.rate)
 
     def _contents(self, products: Products, context: "PriceBook.Context") -> Optional[float]:
         if not products.contains:
