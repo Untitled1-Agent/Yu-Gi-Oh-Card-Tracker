@@ -30,7 +30,7 @@ jobs:
       matrix:
         browser: [webkit]
         width: [1440]
-        probe: [as-is, no-transition, no-trace]
+        probe: [as-is, no-transition]
         part: [1, 2, 3, 4]
 
     steps:
@@ -85,7 +85,7 @@ jobs:
           key: playwright-${{ matrix.browser }}-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
 
       - name: Browser tests
-        run: npm run e2e -- --project=webkit-1440 --workers=3 --repeat-each=8 ${{ matrix.probe == 'no-trace' && '--trace=off' || '' }} e2e/app/probe.spec.ts e2e/app/cards.spec.ts e2e/app/byHand.spec.ts
+        run: npm run e2e -- --project=webkit-1440 --project=webkit-390 --workers=3 --repeat-each=3 --trace=off e2e/app/probe2.spec.ts e2e/app/cards.spec.ts e2e/app/byHand.spec.ts
         env:
           PYTHON: python
           PROBE: ${{ matrix.probe }}
