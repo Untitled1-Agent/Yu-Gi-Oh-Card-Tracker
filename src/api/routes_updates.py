@@ -17,7 +17,7 @@ router = make_router("updates")
 class UpdateJob(BaseModel):
     key: str
     title: str
-    source: str
+    source: Optional[str] = Field(description="null: the job only works with data that is here already")
     every_hours: float
     state: Literal["running", "queued", "off", "due", "waiting"]
     progress: str = Field("", description="Text for people while the job runs")

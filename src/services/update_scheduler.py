@@ -42,7 +42,7 @@ def switched_off() -> bool:
 class Job:
     key: str
     title: str
-    source: str  # the job rests while this source is off
+    source: Optional[str]  # the job rests while this source is off; None: works only with data that is here
     every: timedelta
     run: Callable[[Progress], Awaitable[Optional[Dict[str, Any]]]]
     due: Optional[Callable[[datetime, Optional[datetime]], bool]] = None  # a finer rule than ``every``
@@ -83,7 +83,7 @@ class UpdateScheduler:
     # status --------------------------------------------------------------
 
     def _usable(self, job: Job, settings: Dict[str, Any]) -> bool:
-        return settings["sources"][job.source]
+        return job.source is None or settings["sources"][job.source]
 
     def _is_due(self, job: Job, entry: Dict[str, Any], moment: datetime) -> bool:
         retry = parse_iso(entry.get("retry_at"))

@@ -92,6 +92,7 @@ class PersistenceManager:
         # path and validated by (mtime_ns, size), so a save can audit what
         # changed without re-reading the old file.
         self._collection_snapshots: dict = {}
+        self.rename_listeners: list = []  # called with (old, new) file name
 
     @staticmethod
     def _path_key(path: str) -> str:
@@ -356,6 +357,11 @@ class PersistenceManager:
             self._remember_collection_snapshot(old_path, None)
             self._remember_collection_snapshot(new_path, audit_snapshots.collection_snapshot(collection))
             self._move_changelog(old_filename, new_filename)
+            for listener in self.rename_listeners:
+                try:
+                    listener(old_filename, new_filename)
+                except Exception:
+                    logger.exception("Something kept per collection did not follow the rename")
             before = {"filename": old_filename, "name": old_name}
             after = {"filename": new_filename, "name": collection.name}
             summary = f"Renamed collection {old_filename} ({old_name}) to {new_filename} ({collection.name})"
