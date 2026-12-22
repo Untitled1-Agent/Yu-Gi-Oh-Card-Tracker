@@ -1,0 +1,578 @@
+"""Collection routes (``/api/v1/collections``): collections and their cards."""
+
+import os
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from urllib.parse import quote
+
+from fastapi import HTTPException, Query, Response, status
+from fastapi.responses import JSONResponse
+
+from src.api import common
+from src.api.common import (
+    ADMIN,
+    _io_bound,
+    display_name_for,
+    filename_for_collection_name as _filename_for_collection_name,
+    load_collection as _load_collection,
+    make_router,
+    resolve_api_card as _resolve_api_card,
+    safe_collection_filename as _safe_filename,
+)
+from src.api.errors import STATUS_CODES, ApiError
+from src.api.models import (
+    BatchAdd,
+    BatchEdit,
+    BatchRemove,
+    BatchRequest,
+    BatchResponse,
+    BatchSet,
+    CardAddRequest,
+    CardSetQuantityRequest,
+    CardsListResponse,
+    CollectionCreateRequest,
+    CollectionExport,
+    CollectionListResponse,
+    CollectionRenameRequest,
+    CollectionUpdateRequest,
+    EntryEditRequest,
+    EntryMoveRequest,
+    EntryRefModel,
+    LastChanges,
+    MessageResponse,
+    MutationResponse,
+    StorageCreateRequest,
+)
+from src.api.models_merge import MergedCollection, MergeRequest, MergeStep
+from src.core.audit import audit
+from src.core.changelog_manager import changelog_manager
+from src.core.models import ApiCard, Collection, CollectionCard
+from src.core.persistence import RevisionError, exclusive_files
+from src.core.utils import generate_variant_id
+from src.services import collection_operations as ops
+from src.services import preferences
+from src.services import storage as storage_module
+from src.services.collection_merges import CollectionMerges
+from src.services.importers.merger import CollectionMerger
+from src.services.importers.models import MergeStorageConflictPolicy as Storages, PurchasePriceMergePolicy as Prices
+from src.services.ledger.service import ConflictError, NotFoundError
+from src.services.undo_service import log_records, storage_changes
+from src.services.ygo_api import ygo_service
+
+router = make_router("collections", common.revision_guard)
+
+SAME_STORAGE = {"first": Storages.KEEP_A, "second": Storages.KEEP_B, "rename": Storages.RENAME_B}
+SAME_COPIES = {"average": Prices.WEIGHTED_AVERAGE, "first": Prices.KEEP_EXISTING}
+
+
+def _find_collection_card(collection: Collection, card_id: int) -> CollectionCard:
+    collection_card = next((card for card in collection.cards if card.card_id == card_id), None)
+    if collection_card is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Card not found in collection")
+    return collection_card
+
+
+def _matches(value: Optional[str], expected: Optional[str]) -> bool:
+    return expected is None or value == expected
+
+
+def _apply_request(
+    collection: Collection,
+    api_card: ApiCard,
+    request: CardAddRequest | CardSetQuantityRequest,
+    mode: str,
+) -> ops.OperationResult:
+    return ops.apply_quantity_change(
+        collection, api_card, mode=mode, set_code=request.set_code, rarity=request.rarity,
+        quantity=request.quantity, language=request.language, condition=request.condition,
+        first_edition=request.first_edition, storage_location=request.storage_location,
+        image_id=request.image_id, variant_id=request.variant_id, expected_quantity=request.expected_quantity,
+    )
+
+
+@router.get("/collections", response_model=CollectionListResponse)
+async def list_collections() -> CollectionListResponse:
+    collections = await _io_bound(common.persistence_manager().list_collections)
+    return CollectionListResponse(collections=collections)
+
+
+@router.get("/collections/{filename}", response_model=Collection)
+async def get_collection(filename: str) -> Collection:
+    return await _load_collection(filename)
+
+
+@router.post("/collections", response_model=Collection, status_code=status.HTTP_201_CREATED)
+async def create_collection(request: CollectionCreateRequest) -> Collection:
+    filename = _filename_for_collection_name(request.name)
+    collection = Collection(name=request.name.removesuffix(".json").removesuffix(".yaml").removesuffix(".yml"))
+    try:
+        await _io_bound(common.persistence_manager().create_collection, collection, filename)
+    except FileExistsError:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Collection already exists") from None
+    common.send_revision(filename)
+    return collection
+
+
+@router.post("/collections/merge", response_model=MergedCollection, status_code=status.HTTP_201_CREATED)
+async def merge_collections(request: MergeRequest) -> MergedCollection:
+    """Make a new collection from two others. Both stay as they are."""
+    first, second = _safe_filename(request.first), _safe_filename(request.second)
+    if first == second:
+        raise ApiError(422, "Choose two different collections", "validation_failed", field="second")
+    filename = _filename_for_collection_name(request.name)
+
+    def merge() -> MergedCollection:
+        manager = common.persistence_manager()
+        with exclusive_files(*(os.path.join(manager.data_dir, name) for name in (first, second, filename))):
+            known = set(manager.list_collections())
+            for field, name in (("first", first), ("second", second)):
+                if name not in known:
+                    raise ApiError(404, f"There is no collection {display_name_for(name)} any more", "not_found", field=field)
+            moved: Tuple[Dict[str, str], Dict[str, str]] = ({}, {})
+            merged = CollectionMerger.merge(
+                manager.load_collection(first), manager.load_collection(second), name=display_name_for(filename), moved=moved,
+                storage_conflict_policy=SAME_STORAGE[request.same_storage], purchase_price_policy=SAME_COPIES[request.same_copies])
+            with audit.batch(f"Merge {display_name_for(first)} and {display_name_for(second)}"):
+                manager.create_collection(merged, filename)
+            merge_id = CollectionMerges(manager).add(filename, {first: moved[0], second: moved[1]})
+            common.send_revision(filename)
+        return MergedCollection(file=filename, merge_id=merge_id, copies=sum(
+            entry.quantity for card in merged.cards for variant in card.variants for entry in variant.entries))
+
+    try:
+        return await _io_bound(merge)
+    except FileExistsError:
+        raise ApiError(409, "There is a collection with this name", "conflict", field="name") from None
+
+
+async def _merge_step(do: Callable[[CollectionMerges], List[str]]) -> MergeStep:
+    try:
+        return MergeStep(files=await _io_bound(do, CollectionMerges(common.persistence_manager())))
+    except NotFoundError as exc:
+        raise ApiError(404, str(exc), "not_found") from None
+    except ConflictError as exc:
+        raise ApiError(409, str(exc), "conflict") from None
+
+
+@router.post("/collections/merges/{merge_id}/delete-sources", response_model=MergeStep, dependencies=ADMIN)
+async def delete_merged_sources(merge_id: str) -> MergeStep:
+    """Delete the two collections that were merged. Their scans and purchases follow the copies."""
+    return await _merge_step(lambda merges: merges.delete_sources(merge_id))
+
+
+@router.post("/collections/merges/{merge_id}/restore-sources", response_model=MergeStep, dependencies=ADMIN)
+async def restore_merged_sources(merge_id: str) -> MergeStep:
+    """Take back ``delete-sources``."""
+    return await _merge_step(lambda merges: merges.restore_sources(merge_id))
+
+
+@router.post("/collections/merges/{merge_id}/undo", response_model=MergeStep)
+async def undo_merge(merge_id: str) -> MergeStep:
+    """Remove the merged collection, if both old ones are there and it was not changed since."""
+    return await _merge_step(lambda merges: [merges.undo(merge_id)])
+
+
+@router.delete("/collections/{filename}", response_model=MessageResponse, dependencies=ADMIN)
+async def delete_collection(filename: str) -> MessageResponse:
+    safe_name = _safe_filename(filename)
+    try:
+        await _io_bound(common.persistence_manager().delete_collection, safe_name,
+                        common.expected_revision())
+    except RevisionError as exc:
+        raise common.revision_changed(exc) from exc
+    except FileNotFoundError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Collection not found") from None
+    return MessageResponse(message="Collection deleted")
+
+
+@router.get("/collections/{filename}/cards", response_model=CardsListResponse)
+async def list_collection_cards(
+    filename: str,
+    card_id: Optional[int] = None,
+    name: Optional[str] = None,
+    archetype: Optional[str] = None,
+) -> CardsListResponse:
+    collection = await _load_collection(filename)
+    cards = collection.cards
+    if card_id is not None:
+        cards = [card for card in cards if card.card_id == card_id]
+    if name:
+        lowered_name = name.lower()
+        cards = [card for card in cards if lowered_name in card.name.lower()]
+    if archetype:
+        database_cards = await ygo_service.load_card_database()
+        matching_ids = {
+            card.id
+            for card in database_cards
+            if card.archetype and archetype.lower() in card.archetype.lower()
+        }
+        cards = [card for card in cards if card.card_id in matching_ids]
+    return CardsListResponse(cards=cards)
+
+
+@router.get("/collections/{filename}/cards/{card_id}", response_model=CollectionCard)
+async def get_collection_card(filename: str, card_id: int) -> CollectionCard:
+    collection = await _load_collection(filename)
+    return _find_collection_card(collection, card_id)
+
+
+@router.post("/collections/{filename}/cards", **common.changes_collection(MutationResponse),
+             status_code=status.HTTP_201_CREATED)
+async def add_collection_card(filename: str, request: CardAddRequest) -> Any:
+    _safe_filename(filename)
+    api_card = await _resolve_api_card(request.card_id)
+    collection = await _io_bound(
+        _locked_apply, filename, lambda col: _apply_request(col, api_card, request, mode="ADD")
+    )
+    return common.saved_summary() or MutationResponse(modified=True, collection=collection)
+
+
+@router.patch("/collections/{filename}/cards/{card_id}", **common.changes_collection(MutationResponse))
+async def set_collection_card_quantity(
+    filename: str,
+    card_id: int,
+    request: CardSetQuantityRequest,
+) -> Any:
+    if request.card_id != card_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Path card_id and body card_id differ")
+    _safe_filename(filename)
+    api_card = await _resolve_api_card(card_id)
+    collection = await _io_bound(
+        _locked_apply, filename, lambda col: _apply_request(col, api_card, request, mode="SET")
+    )
+    return common.saved_summary() or MutationResponse(modified=True, collection=collection)
+
+
+@router.delete("/collections/{filename}/cards/{card_id}", **common.changes_collection(MutationResponse))
+async def delete_collection_card(
+    filename: str,
+    card_id: int,
+    variant_id: Optional[str] = None,
+    set_code: Optional[str] = None,
+    rarity: Optional[str] = None,
+    language: Optional[str] = None,
+    condition: Optional[str] = None,
+    first_edition: Optional[bool] = None,
+    storage_location: Optional[str] = None,
+) -> Any:
+    _safe_filename(filename)
+    await _resolve_api_card(card_id)
+
+    def remove_matching(collection: Collection) -> ops.OperationResult:
+        collection_card = _find_collection_card(collection, card_id)
+
+        def matches(variant: Any, entry: Any) -> bool:
+            return ((not variant_id or variant.variant_id == variant_id)
+                    and _matches(variant.set_code, set_code) and _matches(variant.rarity, rarity)
+                    and _matches(entry.language, language) and _matches(entry.condition, condition)
+                    and (first_edition is None or entry.first_edition == first_edition)
+                    and _matches(entry.storage_location, storage_location))
+
+        refs = [
+            ops.EntryRef(card_id=card_id, variant_id=variant.variant_id, condition=entry.condition,
+                         language=entry.language, first_edition=entry.first_edition,
+                         storage_location=entry.storage_location, storage_position=entry.storage_position)
+            for variant in collection_card.variants for entry in variant.entries if matches(variant, entry)
+        ]
+        if not refs:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Matching card entry not found")
+        result = ops.OperationResult(changed=True)
+        for ref in refs:
+            result.records.extend(ops.edit_entry(collection, ref, {"quantity": 0}).records)
+        return result
+
+    collection = await _io_bound(_locked_apply, filename, remove_matching, "API card removal")
+    return common.saved_summary() or MutationResponse(modified=True, collection=collection)
+
+
+@router.get("/collections/{filename}/changelog", response_model=List[Dict[str, Any]])
+async def get_collection_changelog(filename: str, limit: Optional[int] = Query(None, ge=1)) -> List[Dict[str, Any]]:
+    _safe_filename(filename)
+    history = await _io_bound(changelog_manager.load_history, filename)
+    if limit is not None:
+        return history[-limit:]
+    return history
+
+
+
+
+# --------------------------------------------------------------------------- details, rename, export
+
+
+def check_storage_name(name: str) -> str:
+    clean = name.strip()
+    if not clean:
+        raise common.bad_request("Storage name must not be empty")
+    if "/" in clean or "\\" in clean or "\0" in clean:
+        raise common.bad_request("Storage names cannot contain '/' or '\\'")
+    return clean
+
+
+def make_storage(collection: Collection, new: StorageCreateRequest) -> bool:
+    name = check_storage_name(new.name)
+    if any(one.name == name for one in collection.storage_definitions):
+        raise ops.OperationError("A storage with that name already exists", status=409)
+    binder = new.layout_type == "binder"
+    return storage_module.storage_service.add_storage(
+        collection, name, new.type, new.description, None, new.set_code, layout_type=new.layout_type,
+        pages=new.pages if binder else None, rows=new.rows if binder else None, cols=new.cols if binder else None,
+        dividers=new.dividers if new.layout_type == "box" else [])
+
+
+def _locked_apply(
+    filename: str,
+    mutate: Callable[[Collection], ops.OperationResult],
+    description: Optional[str] = None,
+) -> Collection:
+    """Load, change, save and log a collection under its file lock (all or nothing).
+
+    ``mutate`` raises :class:`OperationError` (mapped to its HTTP status) and
+    leaves the file untouched; the save is recorded in the history as one
+    correlated change.
+    """
+    safe_name = _safe_filename(filename)
+    pm = common.persistence_manager()
+    # One history group for both: the undo line then names the save it belongs to.
+    with pm.collection_lock(safe_name), audit.batch():
+        try:
+            collection = pm.load_collection(safe_name)
+        except FileNotFoundError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Collection not found") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        try:
+            pm.check_revision(safe_name, common.expected_revision())
+        except RevisionError as exc:
+            raise common.revision_changed(exc) from exc
+        storages = [one.model_copy(deep=True) for one in collection.storage_definitions]
+        try:
+            result = mutate(collection)
+        except ops.StackChangedError as exc:
+            raise ApiError(exc.status, str(exc), "stack_changed", field=exc.field, current=exc.current) from exc
+        except ops.OperationError as exc:
+            raise ApiError(exc.status, str(exc), STATUS_CODES[exc.status], field=exc.field) from exc
+        if not result.changed:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Collection was not changed")
+        common.note_saved(safe_name, pm.save_collection(collection, safe_name))
+        common.note_undo(safe_name, log_records(changelog_manager, safe_name, result.records, description or "API change",
+                                                  storage_changes(storages, collection.storage_definitions)))
+        return collection
+
+
+def _entry_ref(model: EntryRefModel) -> ops.EntryRef:
+    return ops.EntryRef(**model.model_dump())
+
+
+def _stand_in_api_card(collection: Collection, card_id: int) -> ApiCard:
+    """The editor needs an ApiCard only for id and name; use the collection's own card."""
+    card = next((c for c in collection.cards if c.card_id == card_id), None)
+    if card is None:
+        raise ops.OperationError(f"Card {card_id} is not in the collection", status=404)
+    return ApiCard(id=card.card_id, name=card.name, type="", frameType="", desc="")
+
+
+def _edit(collection: Collection, request: EntryEditRequest) -> ops.OperationResult:
+    try:
+        changes = request.changes.provided()
+    except ValueError as exc:
+        raise ops.OperationError(str(exc)) from exc
+    if not changes and not request.printing:
+        raise ops.OperationError("No changes given")
+    return ops.edit_entry(collection, _entry_ref(request.entry), changes, copies=request.copies,
+                          printing=request.printing and ops.Printing(**request.printing.model_dump()))
+
+
+def _move(collection: Collection, request: EntryMoveRequest) -> ops.OperationResult:
+    ref = _entry_ref(request.entry)
+    return ops.move_entry(collection, _stand_in_api_card(collection, ref.card_id), ref,
+                          request.to_storage, request.quantity, request.to_position)
+
+
+@router.patch("/collections/{filename}", **common.changes_collection(Collection))
+async def update_collection_details(filename: str, request: CollectionUpdateRequest) -> Any:
+    """Change the display name or description (the file name stays; use ``/rename`` for that)."""
+    if request.name is None and request.description is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No changes given")
+
+    def mutate(collection: Collection) -> ops.OperationResult:
+        changed = False
+        if request.name is not None and request.name.strip() and collection.name != request.name.strip():
+            collection.name = request.name.strip()
+            changed = True
+        if request.description is not None and collection.description != request.description:
+            collection.description = request.description
+            changed = True
+        return ops.OperationResult(changed=changed)
+
+    collection = await _io_bound(_locked_apply, filename, mutate)
+    return common.saved_summary() or collection
+
+
+UI_STATE_COLLECTION_KEYS = ("collection_selected_file", "bulk_selected_collection",
+                            "deck_builder_last_collection", "last_collection", "storage_selected_file",
+                            "import_last_collection", "scan_target_collection")
+
+
+@router.post("/collections/{filename}/rename", response_model=Collection)
+async def rename_collection(filename: str, request: CollectionRenameRequest) -> Collection:
+    """Rename the collection file; the history and undo log stay linked to it."""
+    old_name = _safe_filename(filename)
+    new_name = _filename_for_collection_name(request.new_name)
+    display = request.display_name.strip() if request.display_name else display_name_for(new_name)
+    pm = common.persistence_manager()
+    try:
+        collection = await _io_bound(pm.rename_collection, old_name, new_name, display,
+                                     common.expected_revision())
+        common.send_revision(new_name)
+    except RevisionError as exc:
+        raise common.revision_changed(exc) from exc
+    except FileNotFoundError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Collection not found") from None
+    except FileExistsError:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A collection with that name already exists") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if old_name != new_name:
+        await _io_bound(preferences.collection_renamed, old_name, new_name)
+        state = await _io_bound(pm.load_ui_state)
+        updates = {key: new_name for key in UI_STATE_COLLECTION_KEYS if state.get(key) == old_name}
+        if updates:
+            await _io_bound(pm.save_ui_state, updates)
+    return collection
+
+
+@router.get("/collections/{filename}/export", response_model=CollectionExport)
+async def export_collection(filename: str, response: Response, download: bool = False) -> Any:
+    """The complete collection as JSON (``schema_version`` 1); ``download=true`` adds a file name."""
+    safe_name = _safe_filename(filename)
+    collection = await _load_collection(safe_name)
+    export = CollectionExport(
+        exported_at=datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        filename=safe_name,
+        collection=collection,
+    )
+    if not download:
+        return export
+    stem = display_name_for(safe_name)
+    headers = {"Content-Disposition": f'attachment; filename="{quote(stem)}.export.json"'}
+    if response.headers.get("etag"):  # a response of our own does not get the headers of the injected one
+        headers["ETag"] = response.headers["etag"]
+    return JSONResponse(export.model_dump(mode="json"), headers=headers)
+
+
+# --------------------------------------------------------------------------- entries, moves, batches
+
+
+@router.patch("/collections/{filename}/entries", **common.changes_collection(Collection))
+async def edit_collection_entry(filename: str, request: EntryEditRequest) -> Any:
+    """Edit one entry: condition, language, edition, storage, purchase fields or quantity.
+
+    An entry whose new identity matches another entry is merged into it.
+    """
+    collection = await _io_bound(_locked_apply, filename, lambda col: _edit(col, request), "API entry edit")
+    return common.saved_summary() or collection
+
+
+@router.post("/collections/{filename}/entries/move", **common.changes_collection(Collection))
+async def move_collection_entry(filename: str, request: EntryMoveRequest) -> Any:
+    """Move copies of an entry to another storage location (``null`` = unassigned)."""
+    collection = await _io_bound(_locked_apply, filename, lambda col: _move(col, request), "API storage move")
+    return common.saved_summary() or collection
+
+
+@router.get("/collections/{filename}/last-changes", response_model=LastChanges)
+async def last_changes(filename: str) -> LastChanges:
+    """When each card and printing was changed last, in seconds since 1970. What was undone does not count."""
+    return LastChanges(**await _io_bound(changelog_manager.last_changes, _safe_filename(filename)))
+
+
+@router.post("/collections/{filename}/batch", **common.changes_collection(BatchResponse))
+async def batch_collection_operations(filename: str, request: BatchRequest) -> Any:
+    """Apply several operations as one change: all succeed or none is saved.
+
+    Operations: ``add``/``set`` (like ``POST``/``PATCH .../cards``), ``remove``
+    (an entry, or ``quantity`` copies of it), ``edit`` and ``move`` (like
+    ``/entries`` and ``/entries/move``). An error names the card, and in ``field`` the
+    operation (``operations.0``). ``new_storage`` is made first and is undone together with the operations.
+    """
+    _safe_filename(filename)
+    needed = {op.card_id for op in request.operations if isinstance(op, (BatchAdd, BatchSet))}
+    api_cards: Dict[int, ApiCard] = {}
+    if needed:
+        database = await common.card_database()
+        api_cards = {card.id: card for card in database if card.id in needed}
+        missing = sorted(needed - set(api_cards))
+        if missing:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"Cards not found in database: {', '.join(map(str, missing))}")
+
+    def mutate(collection: Collection) -> ops.OperationResult:
+        # What the caller saw is the collection before the batch, not between two of its steps.
+        for index, op in enumerate(request.operations):
+            with _naming(index, op, collection, api_cards):
+                ops.expect(collection, _seen_stack(op))
+        total = ops.OperationResult(changed=request.new_storage is not None and make_storage(collection, request.new_storage))
+        for index, op in enumerate(request.operations):
+            with _naming(index, op, collection, api_cards):
+                result = _apply_batch_op(collection, _without_expectation(op), api_cards)
+            total.changed = total.changed or result.changed
+            total.records.extend(result.records)
+        return total
+
+    description = request.description or f"API batch ({len(request.operations)} operations)"
+    collection = await _io_bound(_locked_apply, filename, mutate, description)
+    return common.saved_summary() or BatchResponse(applied=len(request.operations), collection=collection)
+
+
+@contextmanager
+def _naming(index: int, op: Any, collection: Collection, api_cards: Dict[int, ApiCard]) -> Iterator[None]:
+    try:
+        yield
+    except ops.OperationError as exc:
+        ref = _seen_stack(op)
+        card = next((one for one in collection.cards if one.card_id == ref.card_id), None)
+        known = card or api_cards.get(ref.card_id) or ygo_service.get_card(ref.card_id)
+        variant = next((one for one in card.variants if one.variant_id == ref.variant_id), None) if card else None
+        code = variant.set_code if variant else ref.set_code or getattr(op, "set_code", None)
+        which = ", ".join(filter(None, (code, ref.storage_location)))
+        exc.args = (f"{known.name if known else f'Card {ref.card_id}'}{f' ({which})' if which else ''}: {exc}",)
+        exc.field = f"operations.{index}"
+        raise
+
+
+def _seen_stack(op: Any) -> ops.EntryRef:
+    if not isinstance(op, (BatchAdd, BatchSet)):
+        return _entry_ref(op.entry)
+    return ops.EntryRef(
+        card_id=op.card_id, variant_id=op.variant_id or generate_variant_id(op.card_id, op.set_code, op.rarity, op.image_id),
+        condition=op.condition, language=op.language, first_edition=op.first_edition,
+        storage_location=op.storage_location, storage_position=op.storage_position,
+        expected_quantity=op.expected_quantity)
+
+
+def _without_expectation(op: Any) -> Any:
+    if isinstance(op, (BatchAdd, BatchSet)):
+        return op.model_copy(update={"expected_quantity": None})
+    return op.model_copy(update={"entry": op.entry.model_copy(update={"expected_quantity": None})})
+
+
+def _apply_batch_op(collection: Collection, op: Any, api_cards: Dict[int, ApiCard]) -> ops.OperationResult:
+    if isinstance(op, (BatchAdd, BatchSet)):
+        return ops.apply_quantity_change(
+            collection, api_cards[op.card_id], mode="ADD" if op.op == "add" else "SET",
+            set_code=op.set_code, rarity=op.rarity, quantity=op.quantity, language=op.language,
+            condition=op.condition, first_edition=op.first_edition, storage_location=op.storage_location,
+            storage_position=op.storage_position, image_id=op.image_id, variant_id=op.variant_id,
+            purchase_price=op.purchase_price, market_value=op.market_value, purchase_date=op.purchase_date,
+        )
+    if isinstance(op, BatchRemove):
+        ref = _entry_ref(op.entry)
+        _card, _variant, entry = ops.find_entry(collection, ref)
+        remaining = 0 if op.quantity is None else entry.quantity - op.quantity
+        if remaining < 0:
+            raise ops.OperationError(f"Only {entry.quantity} copies to remove")
+        return ops.edit_entry(collection, ref, {"quantity": remaining})
+    if isinstance(op, BatchEdit):
+        return _edit(collection, op)
+    return _move(collection, op)

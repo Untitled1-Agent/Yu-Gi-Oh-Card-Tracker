@@ -2,11 +2,16 @@ import os
 import json
 import requests
 import logging
-from nicegui import run
+from src.core import audit_snapshots
+from src.core.file_locks import lock_for
+from src.services.async_utils import io_bound
+from src.services.sources import SOURCES, SourceError, app_user_agent, now, reason, refused_until, remember_refusal, source_enabled
+from src.services.update_scheduler import Job
 from typing import Dict, List, Optional
-from datetime import datetime
+from datetime import datetime, timedelta
 import re
 import email.utils
+from urllib.parse import urlsplit
 from src.services.ygo_api import ygo_service
 
 logger = logging.getLogger(__name__)
@@ -18,14 +23,50 @@ BANLIST_DIR = os.path.join(DATA_DIR, "banlists")
 API_URL = "https://db.ygoprodeck.com/api/v7/cardinfo.php"
 GENESYS_URL = "https://www.yugioh-card.com/en/genesys/"
 
-class BanlistService:
-    HEADERS = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
-    }
+KONAMI_OFF = "Konami is switched off in the automatic updates, so its page was not asked"
 
+
+class BanlistService:
     def __init__(self):
         self._fetched = False
+        self.problems: List[str] = []  # sites that refused the app in the last fetch
         self._ensure_directory()
+
+    def _request(self, method, url: str):
+        """One request under the app's own name. A site that refused it is not asked again for a day."""
+        host = urlsplit(url).hostname
+        if host in SOURCES["konami"].hosts and not source_enabled("konami"):
+            return self._refuse(KONAMI_OFF)
+        until = refused_until(url)
+        if not until:
+            response = method(url, headers={"User-Agent": app_user_agent()}, timeout=60)
+            if response.status_code not in (401, 403):
+                return response
+            until = remember_refusal(url, response.status_code)
+        self._refuse(f"{host} refused the app and is not asked again before {until}")
+
+    def _refuse(self, problem: str):
+        if problem not in self.problems:
+            self.problems.append(problem)
+        raise ConnectionError(problem)
+
+    def _not_read(self, name: str, error: Optional[Exception] = None):
+        if str(error) not in self.problems:  # a refusal is noted already
+            self.problems.append(f"{name}: {reason(error) if error else 'No answer'}")
+
+    async def fetch_as_job(self, progress=lambda _: None) -> Dict[str, Optional[str]]:
+        """The job of the automatic updates: the newest date of each official list."""
+        from src.services.deck_rules import OFFICIAL, ban_lists
+
+        await self.fetch_default_banlists()
+        problems = [problem for problem in self.problems if problem != KONAMI_OFF]  # that is a choice, not a failure
+        if problems:
+            raise SourceError("Ban lists", "; ".join(problems), now() + timedelta(hours=6))
+        lists = await io_bound(ban_lists.all)
+        return {entry.family: entry.date for entry in lists if entry.newest and not entry.own and entry.family in OFFICIAL}
+
+    def jobs(self) -> List[Job]:
+        return [Job("ban_lists", "Ban lists", "ygoprodeck", timedelta(days=7), self.fetch_as_job)]
 
     def _ensure_directory(self):
         if not os.path.exists(BANLIST_DIR):
@@ -40,6 +81,7 @@ class BanlistService:
         # if self._fetched: return
 
         logger.info("Fetching default banlists...")
+        self.problems = []
         await self._fetch_and_save("TCG", "tcg")
         await self._fetch_and_save("OCG", "ocg")
         await self._fetch_and_save("Goat", "goat")
@@ -51,7 +93,7 @@ class BanlistService:
         """Scrapes the official TCG Limited list page to find the effective date."""
         try:
             url = "https://www.yugioh-card.com/en/limited/"
-            response = await run.io_bound(requests.get, url, headers=self.HEADERS)
+            response = await io_bound(self._request, requests.get, url)
             if response.status_code == 200:
                 # Look for link format: list_YYYY-MM-DD
                 # Pattern: list_(\d{4}-\d{2}-\d{2})
@@ -69,7 +111,7 @@ class BanlistService:
         try:
             # Use HEAD request to get headers first, or GET if we need content anyway
             # Since fetch_genesys_banlist calls GET, we can just do it there, but helper is nice.
-            response = await run.io_bound(requests.head, GENESYS_URL, headers=self.HEADERS)
+            response = await io_bound(self._request, requests.head, GENESYS_URL)
             if response.status_code == 200:
                 last_modified = response.headers.get("Last-Modified")
                 if last_modified:
@@ -100,7 +142,7 @@ class BanlistService:
         latest_file = files[0]
 
         try:
-            content = await run.io_bound(self._read_json, os.path.join(BANLIST_DIR, latest_file))
+            content = await io_bound(self._read_json, os.path.join(BANLIST_DIR, latest_file))
             existing_cards = content.get("cards", {})
             if existing_cards == current_cards:
                  # Extract date from filename
@@ -119,7 +161,7 @@ class BanlistService:
         try:
             url = f"{API_URL}?banlist={api_param}"
             # Use io_bound for network request to avoid blocking main thread
-            response = await run.io_bound(requests.get, url, headers=self.HEADERS)
+            response = await io_bound(self._request, requests.get, url)
 
             if response.status_code == 200:
                 data = response.json()
@@ -163,17 +205,20 @@ class BanlistService:
                     logger.warning(f"No cards found for banlist {name}")
             else:
                 logger.error(f"Failed to fetch {name} banlist: {response.status_code}")
+                self._not_read(name)
         except Exception as e:
             logger.error(f"Error fetching {name} banlist: {e}")
+            self._not_read(name, e)
 
     async def fetch_genesys_banlist(self):
         """Fetches and parses the Genesys Points list."""
         logger.info("Fetching Genesys banlist...")
         try:
             # 1. Fetch HTML content
-            response = await run.io_bound(requests.get, GENESYS_URL, headers=self.HEADERS)
+            response = await io_bound(self._request, requests.get, GENESYS_URL)
             if response.status_code != 200:
                 logger.error(f"Failed to fetch Genesys page: {response.status_code}")
+                self._not_read("Genesys")
                 return
 
             text = response.text
@@ -252,6 +297,7 @@ class BanlistService:
 
         except Exception as e:
             logger.error(f"Error fetching Genesys: {e}")
+            self._not_read("Genesys", e)
 
     async def save_banlist(self, name: str, data: Dict[str, str], date: Optional[str] = None, banlist_type: Optional[str] = None, max_points: int = 100):
         """
@@ -284,11 +330,18 @@ class BanlistService:
         if date:
             content["date"] = date
 
-        await run.io_bound(self._write_json, filepath, content)
+        await io_bound(self._write_json, filepath, content)
 
     def _write_json(self, filepath, content):
-        with open(filepath, 'w', encoding='utf-8') as f:
-            json.dump(content, f, indent=2)
+        with lock_for(filepath):
+            before = audit_snapshots.read_json_document(filepath)
+            with open(filepath, 'w', encoding='utf-8') as f:
+                json.dump(content, f, indent=2)
+            name = os.path.splitext(os.path.basename(filepath))[0]
+            audit_snapshots.record_document_change(
+                "banlist", name, before, content, depth=2,
+                summary=f"{'Saved' if before is not None else 'Created'} banlist {name}",
+            )
 
     async def load_banlist(self, name: str) -> Dict:
         """
@@ -301,7 +354,7 @@ class BanlistService:
             return {"cards": {}}
 
         try:
-            content = await run.io_bound(self._read_json, filepath)
+            content = await io_bound(self._read_json, filepath)
             if "cards" not in content:
                 content["cards"] = {}
             return content
