@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import stat
 import tempfile
@@ -7,6 +8,9 @@ from typing import Dict, Any
 
 from werkzeug.security import generate_password_hash
 
+from src.core import audit_snapshots
+
+logger = logging.getLogger(__name__)
 CONFIG_FILE = "config.json"
 
 class ConfigManager:
@@ -23,7 +27,8 @@ class ConfigManager:
         try:
             with open(self.config_file, 'r', encoding='utf-8') as f:
                 return json.load(f)
-        except Exception:
+        except Exception as e:
+            logger.warning(f"Failed to load config file {self.config_file}: {e}; falling back to defaults")
             return self._default_config()
 
     def _default_config(self) -> Dict[str, Any]:
@@ -44,6 +49,7 @@ class ConfigManager:
     def save_config(self):
         """Persist config atomically and restrict it to the current OS user."""
         with self._lock:
+            before = audit_snapshots.read_json_document(self.config_file)
             directory = os.path.dirname(os.path.abspath(self.config_file))
             os.makedirs(directory, exist_ok=True)
             fd, temporary_path = tempfile.mkstemp(prefix='.openyugi-config-', dir=directory)
@@ -57,6 +63,10 @@ class ConfigManager:
             finally:
                 if os.path.exists(temporary_path):
                     os.remove(temporary_path)
+            # Secret values (password hashes etc.) are redacted by the audit log.
+            audit_snapshots.record_document_change(
+                "settings", "config", before, self.config, depth=2,
+            )
 
     def _ensure_auth_config(self) -> None:
         """Migrate existing configs to secure, hashed default credentials."""
