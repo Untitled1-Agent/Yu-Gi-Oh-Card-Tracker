@@ -1,6 +1,8 @@
-from typing import List, Optional, Literal
-from pydantic import BaseModel, Field
+from typing import Dict, FrozenSet, List, Optional, Literal
+from pydantic import BaseModel, Field, PrivateAttr
 import uuid
+
+from src.core import stack_origin
 
 # --- Collection Models ---
 
@@ -10,9 +12,16 @@ class CollectionEntry(BaseModel):
     first_edition: bool = False
     quantity: int = 1
     storage_location: Optional[str] = Field(None, description="e.g., Box A, Row 2")
-    purchase_price: Optional[float] = 0.0
+    storage_position: Optional[str] = Field(None, description="Optional slot or divider, e.g., P3-S5 or Div: Handtraps")
+    # Average price of the priced copies; None (or an older file's 0.0) = unknown, not free.
+    purchase_price: Optional[float] = None
+    # How many copies purchase_price covers; None = all of them (src/core/stack_cost.py).
+    priced_quantity: Optional[int] = Field(None, ge=0, description="Copies covered by purchase_price; null = all")
     market_value: Optional[float] = 0.0
     purchase_date: Optional[str] = None
+    scanned_at: Optional[str] = Field(None, description="When the scanner last added this entry (ISO timestamp)")
+    # Which stacks of the file these copies are (src/core/stack_origin.py); empty for new ones. Never stored.
+    _marks: Dict[int, FrozenSet[int]] = PrivateAttr(default_factory=dict)
 
 class StorageDefinition(BaseModel):
     name: str
@@ -20,6 +29,11 @@ class StorageDefinition(BaseModel):
     description: Optional[str] = ""
     image_path: Optional[str] = None
     set_code: Optional[str] = None
+    layout_type: Optional[Literal["none", "binder", "box"]] = "none"
+    pages: Optional[int] = None
+    rows: Optional[int] = None
+    cols: Optional[int] = None
+    dividers: List[str] = Field(default_factory=list)
 
 class CollectionVariant(BaseModel):
     variant_id: str
@@ -46,16 +60,38 @@ class Collection(BaseModel):
     description: Optional[str] = ""
     cards: List[CollectionCard] = []
     storage_definitions: List[StorageDefinition] = []
+    # State of the file when this object was loaded or last saved (not serialized).
+    # PersistenceManager.save_collection uses it to merge changes made by others
+    # since then instead of overwriting them (#585).
+    _base_snapshot: Optional[dict] = PrivateAttr(default=None)
+    _base_path: Optional[str] = PrivateAttr(default=None)  # file the base belongs to
+    _stack_keys: Optional[Dict[int, str]] = PrivateAttr(default=None)  # mark -> key of the stack in that file
 
     @property
     def total_cards(self) -> int:
         return sum(c.total_quantity for c in self.cards)
+
+    def working_copy(self) -> "Collection":
+        """An independent copy that still knows which file and state it came from."""
+        copy = Collection(**self.model_dump())
+        copy.adopt_base(self)
+        stack_origin.copy_marks(self, copy)
+        return copy
+
+    def adopt_base(self, other: "Collection") -> None:
+        """Treat ``other``'s file state as the one this collection is based on."""
+        self._base_snapshot, self._base_path = other._base_snapshot, other._base_path
+        self._stack_keys = other._stack_keys
 
 class Deck(BaseModel):
     name: str = "New Deck"
     main: List[int] = []
     extra: List[int] = []
     side: List[int] = []
+    # Sections of the file when this deck was loaded or last saved (see Collection).
+    _base_sections: Optional[dict] = PrivateAttr(default=None)
+    _base_path: Optional[str] = PrivateAttr(default=None)
+    _revision: Optional[str] = PrivateAttr(default=None)
 
 # --- Legacy Models (Deprecated) ---
 # Keeping these temporarily to prevent immediate ImportErrors in other files during refactoring
@@ -92,6 +128,8 @@ class ApiCardSet(BaseModel):
     set_price: Optional[str] = None
     image_id: Optional[int] = Field(None, alias='card_image_id')
     cardmarket_url: Optional[str] = None
+    # Set by the automatic update while only this source lists the printing ("yugipedia", "ygoprodeck").
+    one_source: Optional[str] = None
 
     model_config = {
         "populate_by_name": True
