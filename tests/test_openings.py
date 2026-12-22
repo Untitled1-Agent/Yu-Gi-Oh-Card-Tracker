@@ -5,9 +5,9 @@ import pytest
 from src.services.ledger.model import Transaction
 from src.services.ledger.service import ConflictError, LedgerService, NotFoundError
 from src.services.price_history import PriceHistoryStore
-from src.services.sealed import matching
+from src.services.sealed import matching, scan_target
 from src.services.sealed.openings import (
-    Assignment, IncompleteOpening, MissingValues, OpeningChange, OpeningService,
+    Assignment, FinishOpening, IncompleteOpening, MissingValues, OpeningChange, OpeningService,
 )
 from src.services.sealed.prices import HistoryPrices
 from src.services.sealed.products import FixedCard, ProductInput, ProductService
@@ -136,17 +136,20 @@ def test_two_boxes_of_one_set_ask_and_suggest_the_one_used_last(world):
     world.stock(product_id, 2, "24.00")
     first, second = world.start(product_id), world.start(product_id)
     assert decide(world, card(1)).opening_id == second
-    world.openings.assign([Assignment(card=card(1), source_ref="x", opening_id=first)])
+    pack = [Assignment(card=card(n), source_ref=f"x{n}", opening_id=first) for n in range(11, 15)]
+    world.openings.assign(pack)  # one full pack: none is in progress now
     found = decide(world, card(2))
     assert (found.decision, found.opening_id) == ("choose", first)
     assert [c.opening_id for c in found.candidates] == [first, second]
     assert found.candidates[0].likelihood > found.candidates[1].likelihood
     [result] = world.assign(card(2))
     assert result.status == "needs_choice" and result.suggestion.opening_id == first
-    assert len(world.view(first).pulls) == 1  # nothing recorded without the owner
+    assert len(world.view(first).pulls) == 4  # nothing recorded without the owner
     # Once the owner says which box they are scanning into, it goes there.
     assert decide(world, card(2), preferred=second).decision == "auto"
     assert world.assign(card(2), preferred=second)[0].opening_id == second
+    # That pack is in progress now, so its next cards need no question.
+    assert (decide(world, card(3)).decision, decide(world, card(3)).opening_id) == ("auto", second)
 
 
 def test_language_tells_two_boxes_apart(world):
@@ -173,20 +176,110 @@ def test_language_is_learned_when_the_box_does_not_say(world):
 
 
 @pytest.mark.parametrize("how", ["bought", "counted"])
-def test_a_single_recorded_before_is_never_claimed(world, how):
+def test_a_single_the_owner_already_has_is_no_reason_to_ask(world, how):
     opening = world.running_box()
     single = {"item": card(1).item(), "quantity": 1}
     world.ledger.record(tx("buy", {**single, "amount": "3.00"}) if how == "bought"
                         else tx("adjust", {**single, "reason": "opening_balance"}))
-    assert world.view(opening).pulls == []
-    for preferred in (None, opening):
-        found = decide(world, card(1), preferred)
-        assert found.decision == "choose" and "separate copy" in " ".join(found.reasons)
-        assert world.assign(card(1), preferred=preferred)[0].status == "needs_choice"
-    assert world.assign(card(2))[0].status == "assigned"
-    # The owner can still say that this copy did come from the box; the single keeps its own cost.
-    assert world.assign(card(1), opening_id=opening)[0].status == "assigned"
-    assert len([lot for lot in world.ledger.lots(key=card(1).item().key) if lot.remaining]) == 2
+    found = decide(world, card(1))
+    assert found.decision == "auto" and not found.orders
+    assert world.assign(card(1))[0].opening_id == opening
+    # The scan is another physical card: the single stays, with its own cost.
+    lots = world.ledger.lots(key=card(1).item().key)
+    assert [lot.remaining for lot in lots] == [1, 1]
+    assert lots[0].cost == (300 if how == "bought" else None)
+
+
+def order(world, *numbers, copies=1, **more):
+    lines = [{"item": card(n).item(), "quantity": copies, "amount": "3.00", "expected": copies} for n in numbers]
+    return world.ledger.record(tx("buy", *lines, counterparty="Fictional Cards", **more)).result["id"]
+
+
+def test_an_ordered_copy_is_asked_about_unless_a_pack_is_in_progress(world):
+    before = order(world, 1)
+    opening = world.running_box()
+    found = decide(world, card(1))
+    assert (found.decision, found.preselected) == ("choose", "opening")  # the box was opened after the order
+    assert "Also expected from an order: 1 copy (Fictional Cards" in found.reasons[-1]
+    assert world.assign(card(1))[0].status == "needs_choice"
+    order(world, 2)
+    assert decide(world, card(2)).preselected == "order"  # ordered after the box was opened
+    assert decide(world, card(1), preferred=opening).decision == "auto"
+    assert decide(world, card(3)).decision == "auto"
+
+    world.assign(card(3))  # a pack is in progress now
+    found = decide(world, card(1))
+    assert found.decision == "auto" and found.orders[0].lot_id == f"{before}:1"
+    [result] = world.assign(card(1))
+    assert result.opening_id == opening and world.ledger.lots(key=card(1).item().key)[0].expected == 1
+
+    # One tap: it was the ordered copy after all. And back.
+    ref = f"scan-{world.refs}"
+    world.openings.release([ref], order_lot_id=f"{before}:1")
+    [lot] = world.ledger.lots(key=card(1).item().key)
+    assert (lot.expected, lot.remaining, len(world.view(opening).pulls)) == (0, 1, 1)
+    assert decide(world, card(1), ref=ref).decision == "from_order"
+    assert world.openings.assign([Assignment(card=card(1), source_ref=ref)])[1][0].status == "from_order"
+    world.openings.assign([Assignment(card=card(1), source_ref=ref, opening_id=opening)])
+    assert world.ledger.lots(key=card(1).item().key)[0].expected == 1 and len(world.view(opening).pulls) == 2
+
+
+def test_ordered_copies_are_counted_one_by_one(world):
+    bought = order(world, 1, copies=2)
+    lot = f"{bought}:1"
+    world.running_box()
+    german = decide(world, card(1, region="DE"))
+    assert german.decision == "none" and not german.orders  # another language is another copy
+    given = [Assignment(card=card(1), source_ref=r, order_lot_id=lot) for r in ("a", "b", "c")]
+    with pytest.raises(ConflictError, match="expected"):
+        world.openings.assign(given)
+    world.openings.assign(given[:1])
+    world.openings.assign(given[:1])  # the same scan again
+    assert world.ledger.lots()[0].expected == 1
+    with pytest.raises(ConflictError, match="Test Card 1"):
+        world.openings.assign([Assignment(card=card(2), source_ref="z", order_lot_id=lot)])
+    # The other copy never came: it is not expected any more.
+    world.ledger.record(tx("adjust", {"item": card(1).item(), "quantity": 1, "reason": "not_sent", "amount": "1.50"}))
+    assert [(x.expected, x.remaining) for x in world.ledger.lots(kind="card")] == [(1, 1)]
+    world.ledger.receive(bought)
+    assert world.ledger.lots(kind="card")[0].expected == 0
+    world.ledger.undo()
+    assert world.ledger.lots(kind="card")[0].expected == 1
+
+
+def test_a_box_still_marked_as_sealed_is_mentioned_never_used(world):
+    product_id = world.product()
+    world.stock(product_id, 2)
+    found = decide(world, card(1))
+    assert found.decision == "none"
+    assert [(c.product_id, c.copies, c.language) for c in found.closed] == [(product_id, 2, "EN")]
+    assert world.assign(card(1))[0].status == "ordinary"
+    assert not decide(world, card(1, region="DE")).closed and not decide(world, card(1, prefix="OTH")).closed
+
+
+def test_the_box_being_scanned_is_remembered_for_every_device(world):
+    product_id = world.product()
+    world.stock(product_id, 2, "24.00")
+    first, second = world.start(product_id), world.start(product_id)
+    assert decide(world, card(1)).decision == "choose"
+    world.openings.scan_into(first)
+    elsewhere = OpeningService(world.ledger)
+    assert elsewhere.suggest([(card(1), None)])[0].opening_id == first
+    assert world.assign(card(1))[0].opening_id == first
+    assert decide(world, card(1), preferred=second).opening_id == second
+    world.openings.finish(first, accept_unrecorded=True)
+    assert world.openings.scanning_into() is None
+    with pytest.raises(ConflictError):
+        world.openings.scan_into(first)
+
+
+def test_a_forgotten_choice_ends_by_itself(world, monkeypatch):
+    opening = world.running_box()
+    world.openings.scan_into(opening)
+    assert world.openings.scanning_into() == opening
+    now = scan_target.time.time()
+    monkeypatch.setattr(scan_target.time, "time", lambda: now + 13 * 3600)
+    assert world.openings.scanning_into() is None
 
 
 def test_a_scan_counts_once(world):
@@ -475,3 +568,122 @@ def test_place_reports_the_reason_for_an_unfit_card(world):
     opening = world.running_box()
     state = matching.OpeningState.build(world.ledger.get(opening), [])
     assert matching.place(state, card(1, "XYZ")) == (None, None, "It does not contain cards of XYZ.")
+
+
+# ------------------------------------------------------------------------------ packs taken out
+
+
+def costs(world, opening):
+    result = world.view(opening).result
+    return result.recorded_cost, result.unopened_cost, result.unrecorded_cost, result.taken_cost
+
+
+def test_unopened_packs_leave_as_sealed_stock_with_their_cost(world):
+    opening = world.running_box(total="10.00", packs=3, cards=2)
+    world.assign(card(1), card(2))
+    assert costs(world, opening) == (333, 667, 0, 0)
+    world.openings.take_packs(opening, 2)
+    assert costs(world, opening) == (333, 0, 0, 667)
+    view = world.view(opening)
+    assert view.result.progress.complete and view.result.progress.units_total == 1
+    pack = next(row for row in world.products.stock() if row.product.type == "booster_pack")
+    assert (pack.sealed, pack.known_cost, pack.product.cards_per_pack, pack.product.set_codes) == (2, 667, 2, ["TDE"])
+    # Such a pack can be sold or opened like any other.
+    world.ledger.record(tx("sell", {"item": pack.product.item("EN"), "quantity": 1, "amount": "5.00"}, date="2026-12-06"))
+    loose = world.start(pack.product.id, date="2026-12-07")
+    assert world.view(loose).result.cost == 333 and world.view(loose).transaction.open.units_total == 1
+    assert world.ledger.book().balance()["difference"] == 0
+    with pytest.raises(ConflictError, match="0 packs"):
+        world.openings.return_packs(opening, 1)
+    with pytest.raises(ConflictError):
+        world.openings.cancel(opening)
+
+
+def test_packs_can_be_put_back_and_counts_stay_possible(world):
+    opening = world.running_box(packs=3, cards=2)
+    world.assign(card(1))
+    with pytest.raises(ConflictError, match="only 2 packs"):
+        world.openings.take_packs(opening, 3)
+    world.openings.take_packs(opening, 2)
+    with pytest.raises(ConflictError, match="taken out"):
+        world.openings.change(opening, OpeningChange(packs=2))
+    with pytest.raises(ConflictError, match="only 1 pack"):
+        world.assign(card(2), opening_id=opening, pack=3)
+    world.openings.return_packs(opening, 1)
+    assert world.view(opening).result.progress.units_unopened == 1
+    world.ledger.undo()
+    assert world.view(opening).result.progress.units_unopened == 0
+
+
+def test_taking_packs_out_of_a_finished_box_does_not_move_the_cards_cost(world):
+    world.prices.cents = {"1001": 100, "1002": 250}
+    opening = world.running_box(total="10.01", packs=3, cards=2)
+    world.assign(card(1), card(2))
+    world.openings.finish(opening, accept_unrecorded=True)
+    before, held = world.view(opening).costs, world.view(opening).result.unopened_cost
+    world.openings.take_packs(opening, 1)
+    after = world.view(opening)
+    assert {k: after.costs[k] for k in before} == before
+    assert after.result.taken_cost + after.result.unopened_cost == held
+
+
+@pytest.mark.parametrize("left, sealed, sold, gone", [("keep_sealed", 2, 0, 0), ("sold", 0, 2, 0), ("given_away", 0, 0, 2),
+                                                      ("not_scanned", 0, 0, 0)])
+def test_finishing_early_says_what_became_of_the_other_packs(world, left, sealed, sold, gone):
+    opening = world.running_box(total="9.00", packs=3, cards=1)
+    world.assign(card(1))
+    with pytest.raises(IncompleteOpening):
+        world.openings.finish(opening)
+    if left == "sold":
+        with pytest.raises(ValueError, match="sold for"):
+            world.openings.finish(opening, FinishOpening(packs_left=left))
+    outcome = world.openings.finish(opening, FinishOpening(packs_left=left, sold_for="7.00" if left == "sold" else None))
+    assert costs(world, opening) == ((300, 600, 0, 0) if left == "not_scanned" else (300, 0, 0, 600))
+    packs = [row for row in world.products.stock() if row.product.type == "booster_pack"]
+    assert [(r.sealed, r.sold, r.gone) for r in packs] == ([(sealed, sold, gone)] if left != "not_scanned" else [])
+    if left == "sold":
+        assert sum(m.result for m in world.ledger.book().movements) == 100
+    world.ledger.undo(outcome.operation_id)  # one step back takes everything back
+    assert not world.view(opening).transaction.open.finished
+    assert world.view(opening).result.progress.units_unopened == 2
+
+
+def test_an_estimate_is_marked_and_replaced_when_the_price_arrives(world):
+    world.prices.cents = {"1001": 100, "1002": 300}
+    opening = world.running_box(total="12.00", packs=1, cards=3)
+    world.assign(card(1), card(2), card(3))
+    view = world.view(opening)
+    third = next(p.id for p in view.pulls if p.item.label.startswith("Test Card 3"))
+    assert view.estimated == {third} and (view.result.estimate, view.costs[third]) == (100, 240)
+    world.prices.cents["1003"] = 200
+    assert world.openings.refresh_prices() == 1 and world.openings.refresh_prices() == 0
+    view = world.view(opening)
+    assert not view.estimated and view.result.estimate is None and view.costs[third] == 400
+
+    world.openings.release([third])
+    del world.prices.cents["1003"]
+    world.assign(card(3))
+    world.prices.cents["1003"] = 200
+    world.openings.finish(opening)  # looks once more before settling
+    assert world.view(opening).result.unpriced_cards == 0
+
+
+def test_a_finished_opening_is_settled_again_only_on_request(world):
+    world.prices.cents = {"1001": 100}
+    opening = world.running_box(total="12.00", packs=1, cards=2)
+    world.assign(card(1), card(2))
+    world.openings.finish(opening)
+    world.prices.cents["1002"] = 300
+    assert world.openings.refresh_prices() == 0 and world.view(opening).result.estimate == 100
+    with pytest.raises(ConflictError, match="asked for"):
+        world.openings.update_prices(opening)
+    world.openings.update_prices(opening, resettle=True)
+    assert sorted(world.view(opening).costs.values()) == [300, 900]
+
+
+def test_without_any_price_every_card_counts_the_same_and_nothing_is_an_estimate(world):
+    opening = world.running_box(total="9.00", packs=1, cards=3)
+    world.assign(card(1), card(2), card(3))
+    view = world.view(opening)
+    assert set(view.costs.values()) == {300}
+    assert not view.result.by_value and view.result.estimate is None and view.result.unpriced_cards == 3

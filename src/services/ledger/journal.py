@@ -6,6 +6,10 @@ to bottom, nothing is ever rewritten, and undoing an operation is a new operatio
 puts the previous values back. A line is written with one call and flushed to disk; an
 operation is either in the journal completely or not at all.
 
+Several processes may use the same journal: a writer holds :meth:`Journal.exclusive` from
+reading the latest state until its line is on disk, and every process reads what others
+added before it answers.
+
 A damaged line stops the ledger with an error instead of being skipped, because the
 figures after it could not be trusted. Only an unfinished last line (a crash while
 writing, never reported as saved) is dropped, and kept next to the journal.
@@ -16,10 +20,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from src.core.file_locks import lock_for
+from src.services.ledger.process_lock import LockTimeout, process_lock
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +64,7 @@ class Operation:
 class Journal:
     def __init__(self, path: str) -> None:
         self.path = path
+        self._depth = 0
         self._reset()
 
     def _reset(self) -> None:
@@ -68,10 +75,31 @@ class Journal:
         self.by_request: Dict[str, Operation] = {}
         self._signature: Optional[Tuple[int, int, int]] = None
         self._good_size = 0
+        self._last_line = b""  # to recognise that a longer file is this one plus new lines
 
     @property
     def lock(self):
+        """Keeps the threads of this process apart. Enough for reading, not for writing."""
         return lock_for(self.path)
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """Keep every other thread and process from writing; read the file again inside."""
+        with self.lock:
+            if self._depth:
+                yield
+                return
+            held = process_lock(self.path + ".lock")
+            try:
+                held.__enter__()
+            except (LockTimeout, OSError) as exc:
+                raise JournalError(f"the ledger could not be locked for writing: {exc}") from exc
+            self._depth = 1
+            try:
+                yield
+            finally:
+                self._depth = 0
+                held.__exit__(None, None, None)
 
     def _file_signature(self) -> Optional[Tuple[int, int, int]]:
         try:
@@ -81,33 +109,49 @@ class Journal:
         return info.st_ino, info.st_size, info.st_mtime_ns
 
     def refresh(self) -> bool:
-        """Read the file again if it is not the one in memory (first use, restored backup)."""
+        """Catch up with the file. ``True``: it is another file (first use, restored backup), so
+        nothing derived from the old state holds. Lines another process added are just applied.
+        """
         signature = self._file_signature()
         if signature == self._signature and (signature is not None or not self.operations):
             return False
-        self._reset()
-        if signature is None:
-            return True
-        with open(self.path, "rb") as handle:
-            data = handle.read()
+        data, start = b"", 0
+        if signature is not None:
+            with open(self.path, "rb") as handle:
+                if self._last_line and self._signature and signature[0] == self._signature[0]:
+                    handle.seek(self._good_size - len(self._last_line))
+                    if handle.read(len(self._last_line)) == self._last_line:
+                        start = self._good_size
+                handle.seek(start)
+                data = handle.read()
+        if not start:
+            self._reset()
+        self._read_lines(data, start)
+        self._signature = signature
+        return not start
+
+    def _read_lines(self, data: bytes, start: int) -> None:
         offset = 0
-        for number, raw in enumerate(data.split(b"\n"), start=1):
+        for raw in data.split(b"\n"):
             end = offset + len(raw) + 1
             complete = end <= len(data)
             if raw.strip():
                 try:
-                    self._apply(self._parse(json.loads(raw)))
+                    op = self._parse(json.loads(raw))
+                    if op.seq != self.next_seq:
+                        raise ValueError(f"operation {op.seq} where {self.next_seq} is expected")
+                    self._apply(op)
                 except (ValueError, KeyError, TypeError, AttributeError) as exc:
                     if not complete:
                         logger.warning("Ledger journal: ignoring an unfinished last line (%d bytes)", len(raw))
                         break
+                    number = len(self.operations) + 1
                     self._reset()
                     raise JournalError(f"{self.path}, line {number} is damaged ({exc}); "
                                        "restore it from a backup") from exc
+                self._last_line = raw + (b"\n" if complete else b"")
             offset = min(end, len(data))
-        self._good_size = offset
-        self._signature = signature
-        return True
+        self._good_size = start + offset
 
     @staticmethod
     def _parse(raw: Dict[str, Any]) -> Operation:
@@ -141,7 +185,7 @@ class Journal:
         return self.operations[-1].seq + 1 if self.operations else 1
 
     def append(self, op: Operation) -> None:
-        """Write ``op`` durably, then apply it. The caller holds :attr:`lock` and has refreshed."""
+        """Write ``op`` durably, then apply it. The caller holds :meth:`exclusive` and has refreshed."""
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         data = op.to_json().encode("utf-8") + b"\n"
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
@@ -170,4 +214,5 @@ class Journal:
                 raise JournalError(f"the ledger could not be saved: {exc}") from exc
         self._apply(op)
         self._good_size += len(data)
+        self._last_line = data.lstrip(b"\n")
         self._signature = self._file_signature()

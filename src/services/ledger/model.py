@@ -71,6 +71,8 @@ class Line(_Record):
     reason: Optional[str] = None
     label: str = ""
     link: Dict[str, str] = Field(default_factory=dict)  # e.g. what an expense was for
+    expected: int = Field(0, ge=0)  # bought copies the owner has not confirmed as received yet
+    arrived: List[str] = Field(default_factory=list)  # scans recognised as copies of this line
 
 
 class UnitInfo(_Record):
@@ -140,12 +142,14 @@ class Valuation(_Record):
 
 
 class Pull(_Record):
-    """One physical copy that came out of an opened product. Its id is also its lot id."""
+    """One physical copy (a card, a box of a case, an unopened pack) that came out of an opened
+    product. Its id is also its lot id."""
 
     id: str
     seq: int = 0
     order: int = 0  # position within the operation that recorded or moved it
     opening_id: str
+    whole_unit: bool = False  # a pack taken out unopened, not a card; it belongs to no unit number
     item: ItemRef
     unit: int = Field(ge=0)
     slot: Optional[str] = None

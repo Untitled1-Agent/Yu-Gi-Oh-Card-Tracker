@@ -13,13 +13,13 @@ from src.api.common import make_router
 from src.api.ledger_common import IdempotencyKey, call, change_fields
 from src.api.ledger_views import (
     AssignOut, AssignResultOut, CardsChangeOut, OpeningChangeOut, OpeningDetail, OpeningEventOut, OpeningList,
-    OpeningOut, RemovedOut, SuggestionList, SuggestionOut, event_out, opening_out,
+    OpeningOut, RemovedOut, ScanTargetOut, SuggestionList, SuggestionOut, event_out, opening_out,
 )
 from src.core.actor_context import get_current_actor
 from src.services.ledger.service import Amount, Outcome
 from src.services.sealed import events as live
 from src.services.sealed import openings
-from src.services.sealed.openings import Assignment, OpeningChange, StartOpening
+from src.services.sealed.openings import Assignment, FinishOpening, OpeningChange, StartOpening
 from src.services.sealed.yugioh import CardInput
 
 router = make_router("openings")
@@ -59,7 +59,7 @@ class ScannedCard(_Input):
 
 class SuggestInput(_Input):
     cards: List[ScannedCard] = Field(min_length=1, max_length=1000)
-    preferred_opening_id: Optional[str] = Field(None, description="The product the owner said they are scanning into")
+    preferred_opening_id: Optional[str] = Field(None, description="Overrides the remembered product to scan into")
 
 
 @router.post("/openings/suggest", response_model=SuggestionList)
@@ -67,7 +67,26 @@ async def suggest(data: SuggestInput) -> SuggestionList:
     """Where cards in the scan preview would go. Writes nothing. Earlier cards of the list count as placed."""
     found = await call(openings.opening_service.suggest, [(c.card, c.source_ref) for c in data.cards],
                        preferred_id=data.preferred_opening_id)
-    return SuggestionList(suggestions=[SuggestionOut.of(s, c.source_ref) for s, c in zip(found, data.cards)])
+    into = data.preferred_opening_id or await call(openings.opening_service.scanning_into)
+    return SuggestionList(scanning_into=into, suggestions=[SuggestionOut.of(s, c.source_ref) for s, c in zip(found, data.cards)])
+
+
+@router.get("/openings/scan-target", response_model=ScanTargetOut)
+async def get_scan_target() -> ScanTargetOut:
+    """The product the owner is scanning into, the same on every device. Null: none chosen."""
+    return ScanTargetOut(opening_id=await call(openings.opening_service.scanning_into))
+
+
+class ScanTargetInput(_Input):
+    opening_id: Optional[str]
+
+
+@router.put("/openings/scan-target", response_model=ScanTargetOut)
+async def set_scan_target(data: ScanTargetInput) -> ScanTargetOut:
+    """Remember "I am scanning into this box" until it is finished, cleared, or unused for 12 hours."""
+    chosen = await call(openings.opening_service.scan_into, data.opening_id)
+    live.opening_events.publish(live.OpeningEvent("scan_target.changed", data=chosen))
+    return ScanTargetOut(opening_id=chosen)
 
 
 class AssignInput(_Input):
@@ -77,7 +96,9 @@ class AssignInput(_Input):
 
 @router.post("/openings/assign", response_model=AssignOut)
 async def assign(data: AssignInput, key: Optional[str] = IdempotencyKey) -> AssignOut:
-    """Record cards as coming from opened products. Without ``opening_id`` only a clear fit is recorded."""
+    """Record cards as coming from opened products. Without ``opening_id`` only a clear fit is recorded.
+
+    ``order_lot_id`` instead says that the card is a copy that was ordered: it counts as received."""
     by = "agent" if get_current_actor().kind == "api_key" else "owner"
     outcome, results = await call(openings.opening_service.assign, data.cards, preferred_id=data.preferred_opening_id,
                                   request_id=key, by=by)
@@ -120,13 +141,15 @@ async def move_cards(data: MoveInput, key: Optional[str] = IdempotencyKey) -> Ca
 
 class ReleaseInput(_Input):
     cards: List[str] = Field(min_length=1, max_length=1000, description="Pull ids or scan source_refs")
+    order_lot_id: Optional[str] = Field(None, description="They are the copies ordered in this purchase, now received")
 
 
 @router.post("/openings/cards/release", response_model=CardsChangeOut)
 async def release_cards(data: ReleaseInput, key: Optional[str] = IdempotencyKey) -> CardsChangeOut:
     """These cards did not come out of an opened product: ordinary cards again."""
     before = await _owners(data.cards)
-    return await _cards_changed(await call(openings.opening_service.release, data.cards, request_id=key), before)
+    outcome = await call(openings.opening_service.release, data.cards, order_lot_id=data.order_lot_id, request_id=key)
+    return await _cards_changed(outcome, before)
 
 
 class CorrectInput(_Input):
@@ -201,7 +224,7 @@ async def get_opening(opening_id: str) -> OpeningDetail:
 
 @router.patch("/openings/{opening_id}", response_model=OpeningChangeOut)
 async def change_opening(opening_id: str, data: OpeningChange, key: Optional[str] = IdempotencyKey) -> OpeningChangeOut:
-    """Correct packs, cards per pack, language, opening day, cost method or the value of unrecorded cards."""
+    """Correct name, packs, cards per pack, language, opening day, cost method or the value of unrecorded cards."""
     return await _changed(await call(openings.opening_service.change, opening_id, data, request_id=key))
 
 
@@ -225,6 +248,39 @@ async def set_pack(opening_id: str, pack: int, data: PackInput, key: Optional[st
                                      actual_cards=data.actual_cards, request_id=key))
 
 
+class TakePacksInput(_Input):
+    packs: int = Field(ge=1, le=1000)
+    pack_product_id: Optional[str] = Field(None, description="The booster pack they are; default: known or created")
+
+
+@router.post("/openings/{opening_id}/packs/take-out", response_model=OpeningChangeOut)
+async def take_packs(opening_id: str, data: TakePacksInput, key: Optional[str] = IdempotencyKey) -> OpeningChangeOut:
+    """Take unopened packs out as sealed stock with their share of the cost, to keep, sell or open one by one."""
+    return await _changed(await call(openings.opening_service.take_packs, opening_id, data.packs,
+                                     product_id=data.pack_product_id, request_id=key))
+
+
+class PutBackInput(_Input):
+    packs: int = Field(ge=1, le=1000)
+
+
+@router.post("/openings/{opening_id}/packs/put-back", response_model=OpeningChangeOut)
+async def return_packs(opening_id: str, data: PutBackInput, key: Optional[str] = IdempotencyKey) -> OpeningChangeOut:
+    """The packs are still in the box after all. Only packs that were not sold or opened."""
+    return await _changed(await call(openings.opening_service.return_packs, opening_id, data.packs, request_id=key))
+
+
+class PricesInput(_Input):
+    resettle: bool = Field(False, description="Needed for a finished opening: its costs change")
+
+
+@router.post("/openings/{opening_id}/prices", response_model=OpeningChangeOut)
+async def update_prices(opening_id: str, data: PricesInput, key: Optional[str] = IdempotencyKey) -> OpeningChangeOut:
+    """Look again for the opening-day price of cards that count with an estimate."""
+    return await _changed(await call(openings.opening_service.update_prices, opening_id, resettle=data.resettle,
+                                     request_id=key))
+
+
 class ContentsInput(_Input):
     slots: Optional[Dict[str, int]] = Field(None, description="Copies per entry of `contents`; default: all that are left")
 
@@ -235,16 +291,11 @@ async def tick_contents(opening_id: str, data: ContentsInput, key: Optional[str]
     return await _changed(await call(openings.opening_service.tick_fixed, opening_id, data.slots, request_id=key))
 
 
-class FinishInput(_Input):
-    accept_unrecorded: bool = Field(False, description="Finish although packs or cards are not recorded")
-    date: Optional[str] = None
-
-
 @router.post("/openings/{opening_id}/finish", response_model=OpeningChangeOut)
-async def finish_opening(opening_id: str, data: FinishInput, key: Optional[str] = IdempotencyKey) -> OpeningChangeOut:
-    """Settle the cost. 409 ``not_all_recorded`` says how many packs and cards are missing."""
-    return await _changed(await call(openings.opening_service.finish, opening_id, accept_unrecorded=data.accept_unrecorded,
-                                     date=data.date, request_id=key))
+async def finish_opening(opening_id: str, data: FinishOpening, key: Optional[str] = IdempotencyKey) -> OpeningChangeOut:
+    """Settle the cost. 409 ``not_all_recorded`` says how many packs and cards are missing; then send
+    ``packs_left`` and ``accept_missing_cards``."""
+    return await _changed(await call(openings.opening_service.finish, opening_id, data, request_id=key))
 
 
 @router.post("/openings/{opening_id}/reopen", response_model=OpeningChangeOut)

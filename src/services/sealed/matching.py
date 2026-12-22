@@ -3,12 +3,17 @@
 A product *fits* when it is being opened, contains the card's set (or lists the card
 itself), was sold in the card's language, and still has room for a card. Then:
 
-* one clear fit: ``auto``;
-* several fits: ``choose``, with the product used last as the suggestion;
-* the owner said which product they are scanning into: ``auto`` for that product;
-* anything that could make an automatic answer wrong (a copy of the same printing that was
-  bought or recorded separately, an unclear language): ``choose``, never ``auto``;
-* no fit: ``none``, an ordinary card.
+* the owner said which product they are scanning into, or exactly one fitting product has a
+  pack in progress: ``auto``. A copy of the same printing that was ordered and has not been
+  confirmed as received is mentioned (``orders``), so the owner can correct it with one tap;
+* neither, but such an ordered copy exists: ``choose``, the likelier answer ``preselected``;
+* neither, and one product fits: ``auto``; several fit: ``choose``;
+* a language that is not known or unlike the cards before: ``choose``;
+* no fit: ``none``, an ordinary card. ``orders`` and ``closed`` say whether it could be an
+  ordered copy or come from a product that is still marked as sealed. Never automatic.
+
+Copies that were received or counted long ago play no role: the scanned card is another
+physical card, and nothing recorded earlier is ever taken away from it.
 
 ``likelihood`` orders the candidates and helps explain them. It is a rule of thumb, not a
 measured probability, and it never decides about ``auto``.
@@ -18,13 +23,13 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Iterable, List, Literal, Optional, Tuple
+from typing import Dict, Iterable, List, Literal, Optional, Tuple
 
 from src.services.ledger.book import Lot, Progress, opening_progress
 from src.services.ledger.model import OpenInfo, Pull, Transaction
 from src.services.sealed.yugioh import CardInput, code_language, same_printing, set_prefix
 
-Decision = Literal["auto", "choose", "none", "assigned"]
+Decision = Literal["auto", "choose", "none", "assigned", "from_order"]
 LEARN_LANGUAGE_AFTER = 3  # recorded cards that agree before they speak for the box
 
 
@@ -48,7 +53,8 @@ class OpeningState:
             id=tx.id, name=str(tx.open.plan.get("product_name") or tx.lines[0].item.label), info=tx.open,
             progress=opening_progress(tx.open, mine), last_used=max([tx.seq, *(p.seq for p in mine)]),
             slot_counts=Counter(p.slot for p in mine if p.slot is not None),
-            languages=Counter(p.item.facets["language"] for p in mine if p.item.facets.get("language")), pulls=mine)
+            languages=Counter(p.item.facets["language"] for p in mine
+                              if p.item.facets.get("language") and not p.whole_unit), pulls=mine)
 
     @property
     def language(self) -> Optional[str]:
@@ -95,6 +101,33 @@ class Suggestion:
     rejected: List[Rejection] = field(default_factory=list)
     reasons: List[str] = field(default_factory=list)
     pull_id: Optional[str] = None
+    orders: List["OrderedCopy"] = field(default_factory=list)
+    preselected: Optional[Literal["opening", "order"]] = None  # for "choose"
+    closed: List["ClosedProduct"] = field(default_factory=list)
+
+
+@dataclass
+class OrderedCopy:
+    """Copies of this printing that were bought and not confirmed as received."""
+
+    lot_id: str
+    transaction_id: str
+    name: str
+    date: str
+    copies: int
+    seq: int
+    likelihood: float = 0.0
+
+
+@dataclass
+class ClosedProduct:
+    """A product in stock, still sealed as far as is known, that could contain the card."""
+
+    product_id: str
+    name: str
+    language: Optional[str]
+    copies: int
+    lot_id: str
 
 
 def place(state: OpeningState, card: CardInput) -> Tuple[Optional[int], Optional[str], str]:
@@ -118,12 +151,14 @@ def place(state: OpeningState, card: CardInput) -> Tuple[Optional[int], Optional
     return None, None, "Every pack of this product is already recorded."
 
 
-def _language_check(state: OpeningState, card: CardInput) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def _language_check(state: OpeningState, card: CardInput, chosen: bool,
+                    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """(rejection, caution, reason)."""
-    mine = code_language(card.set_code) or card.language
+    mine = card_language(card)
     if state.language:
         if mine is None:
-            return None, f"The language of the card is not known; the product is {state.language}.", None
+            note = f"The language of the card is not known; the product is {state.language}."
+            return (None, None, note) if chosen else (None, note, None)
         if mine != state.language:
             return f"The product is {state.language}, the card is {mine}.", None, None
         return None, None, f"Language {mine} matches."
@@ -133,11 +168,30 @@ def _language_check(state: OpeningState, card: CardInput) -> Tuple[Optional[str]
     return None, None, None
 
 
-def suggest(card: CardInput, states: Iterable[OpeningState], separate: Iterable[Lot] = (),
-            preferred_id: Optional[str] = None) -> Suggestion:
-    """``separate``: lots with copies left that did not come out of an opened product."""
-    fits: List[Tuple[OpeningState, Candidate]] = []
+def card_language(card: CardInput) -> Optional[str]:
+    return code_language(card.set_code) or card.language
+
+
+def ordered_copies(card: CardInput, lots: Iterable[Lot], names: Dict[str, str]) -> List[OrderedCopy]:
+    """Lots with copies on their way that could be this card, oldest order first."""
+    item, language, out = card.item(), card_language(card), []
+    for lot in lots:
+        other = lot.item
+        if lot.expected < 1 or other.kind != "card" or other.facets.get("language", language) != (
+                language or other.facets.get("language")):
+            continue
+        if other.key == item.key or same_printing(other.info, item.info):
+            out.append(OrderedCopy(lot.id, lot.transaction_id, names.get(lot.transaction_id) or "an order", lot.date,
+                                   lot.expected, lot.seq))
+    return sorted(out, key=lambda o: (o.date, o.seq))
+
+
+def suggest(card: CardInput, states: Iterable[OpeningState], orders: Iterable[OrderedCopy] = (),
+            preferred_id: Optional[str] = None, closed: Iterable[ClosedProduct] = ()) -> Suggestion:
+    """``orders``: from :func:`ordered_copies`; ``closed``: sealed products that could contain the card."""
+    fits: List[Tuple[OpeningState, Candidate, bool]] = []
     rejected: List[Rejection] = []
+    expected, sealed = list(orders), list(closed)
     running = list(states)
     last = max(running, key=lambda s: s.last_used, default=None)
     for state in running:
@@ -145,7 +199,8 @@ def suggest(card: CardInput, states: Iterable[OpeningState], separate: Iterable[
         if unit is None:
             rejected.append(Rejection(state.id, state.name, reason))
             continue
-        refusal, caution, match = _language_check(state, card)
+        chosen = state.id == preferred_id
+        refusal, caution, match = _language_check(state, card, chosen)
         if refusal:
             rejected.append(Rejection(state.id, state.name, refusal))
             continue
@@ -153,7 +208,8 @@ def suggest(card: CardInput, states: Iterable[OpeningState], separate: Iterable[
         weight = 1.0
         progress = state.progress
         started = next((u for u in progress.units if u.unit == unit), None)
-        if unit and started is not None and started.count:
+        in_progress = bool(unit and started is not None and started.count)
+        if in_progress:
             size = f" of {started.size}" if started.size else ""
             reasons.append(f"Pack {unit} is in progress ({started.count}{size} cards).")
             weight += 2
@@ -162,35 +218,50 @@ def suggest(card: CardInput, states: Iterable[OpeningState], separate: Iterable[
             reasons.append(f"Pack {unit}{total} would be next.")
         if state is last:
             reasons.append("It is the product used last.")
-            weight += 3
-        if state.id == preferred_id:
+            weight += 1
+        if chosen:
             reasons.insert(0, "You are scanning into this product.")
             weight += 20
         fits.append((state, Candidate(state.id, state.name, unit, slot, weight, reasons, [caution] if caution else [],
-                                      progress.units_unopened, progress.cards_left)))
+                                      progress.units_unopened, progress.cards_left), in_progress))
     if not fits:
-        return Suggestion("none", rejected=rejected, reasons=["No opened product with cards left fits this card."])
+        reasons = ["No opened product with cards left fits this card."]
+        if expected:
+            reasons.append(_order_note(expected))
+        reasons += [f"{c.name} is still marked as sealed and could contain it." for c in sealed]
+        _share(expected, 1.0)
+        return Suggestion("none", rejected=rejected, reasons=reasons, orders=expected, closed=sealed)
 
-    item = card.item()
-    copies = [lot for lot in separate if lot.item.kind == "card" and (
-        lot.item.key == item.key or same_printing(lot.item.info, item.info))]
-    alternative = 0.5
-    if copies:
-        alternative = 4.0
-        count = sum(lot.remaining for lot in copies)
-        note = (f"You already recorded {count} separate {'copy' if count == 1 else 'copies'} of this printing "
-                f"({copies[-1].date}); this could be that card.")
-        for _, candidate in fits:
-            candidate.cautions.append(note)
-    total = sum(c.likelihood for _, c in fits) + alternative
-    fits.sort(key=lambda f: (f[1].opening_id == preferred_id, f[0].last_used), reverse=True)
-    for _, candidate in fits:
+    fits.sort(key=lambda f: (f[1].opening_id == preferred_id, f[2], f[0].last_used), reverse=True)
+    state, best, busy = fits[0]
+    known = best.opening_id == preferred_id or (busy and sum(1 for f in fits if f[2]) == 1)
+    clear = known or (len(fits) == 1 and not expected)
+    order_first = False
+    weight = 0.0
+    if expected:  # whatever was recorded later is the likelier explanation; a rule of thumb
+        order_first = not known and max(o.seq for o in expected) > state.last_used
+        weight = best.likelihood * (0.1 if known else 1.5 if order_first else 0.5)
+    total = sum(c.likelihood for _, c, _ in fits) + weight + 0.5
+    for _, candidate, _ in fits:
         candidate.likelihood = round(candidate.likelihood / total, 2)
-    candidates = [candidate for _, candidate in fits]
-    best = candidates[0]
-    clear = len(candidates) == 1 or best.opening_id == preferred_id
+    _share(expected, weight / total)
+    candidates = [candidate for _, candidate, _ in fits]
     decision: Decision = "auto" if clear and not best.cautions else "choose"
     reasons = list(best.reasons) + list(best.cautions)
-    if not clear:
+    if expected:
+        reasons.append(_order_note(expected))
+    if len(fits) > 1 and not known:
         reasons.append(f"{len(candidates)} opened products fit; please check.")
-    return Suggestion(decision, best.opening_id, best.unit, best.slot, candidates, rejected, reasons)
+    return Suggestion(decision, best.opening_id, best.unit, best.slot, candidates, rejected, reasons, orders=expected,
+                      preselected=None if decision == "auto" else "order" if order_first else "opening", closed=sealed)
+
+
+def _order_note(orders: List[OrderedCopy]) -> str:
+    count = sum(o.copies for o in orders)
+    return f"Also expected from an order: {count} {'copy' if count == 1 else 'copies'} ({orders[0].name}, {orders[0].date})."
+
+
+def _share(orders: List[OrderedCopy], total: float) -> None:
+    copies = sum(o.copies for o in orders)
+    for order in orders:
+        order.likelihood = round(total * order.copies / copies, 2)

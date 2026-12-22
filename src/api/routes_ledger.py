@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 
 from fastapi import Query
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.api.common import make_router
 from src.api.ledger_common import IdempotencyKey, call, change_fields
@@ -69,6 +69,19 @@ async def remove_transaction(transaction_id: str, key: Optional[str] = Idempoten
     """Remove a transaction; refused while sales or openings use its copies."""
     outcome = await call(ledger.ledger_service.void, transaction_id, request_id=key)
     return RemovedOut(**change_fields(outcome), id=transaction_id)
+
+
+class ReceiveInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    lines: Optional[Dict[str, int]] = Field(None, description="Line id -> copies that arrived; default: everything")
+
+
+@router.post("/ledger/transactions/{transaction_id}/receive", response_model=TransactionChange)
+async def receive_order(transaction_id: str, data: ReceiveInput,
+                        key: Optional[str] = IdempotencyKey) -> TransactionChange:
+    """Confirm that ordered copies arrived. Copies that never come are an ``adjust`` (``missing``, ``not_sent``)."""
+    outcome = await call(ledger.ledger_service.receive, transaction_id, data.lines, request_id=key)
+    return TransactionChange(**change_fields(outcome), transaction=await call(_view, transaction_id))
 
 
 @router.get("/ledger/lots", response_model=LotList)

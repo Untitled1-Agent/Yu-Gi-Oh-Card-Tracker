@@ -1,6 +1,6 @@
 """Ledger service: record, correct and undo transactions; read lots and balances.
 
-Every write goes through :meth:`LedgerService.run`: take the file lock, build the new
+Every write goes through :meth:`LedgerService.run`: take the lock (threads and processes), build the new
 state, derive the whole book from it, refuse it if anything does not add up, append one
 journal line, record the audit entry. A ``request_id`` makes a call repeatable: the same
 request again returns the first result and changes nothing.
@@ -63,6 +63,7 @@ class LineInput(_Input):
     reason: Optional[str] = None
     label: str = ""
     link: Dict[str, str] = Field(default_factory=dict)
+    expected: Optional[int] = Field(None, ge=0, description="Bought copies that have not arrived yet; default: none")
 
 
 class ExtraInput(_Input):
@@ -181,7 +182,8 @@ class LedgerService:
         return self.journal.path
 
     def add_listener(self, callback: Callable[[Operation], None]) -> None:
-        """Call ``callback(operation)`` after each saved operation, in the writing thread."""
+        """Call ``callback(operation)`` after each saved operation. One saved by another process
+        is passed on as soon as this process reads the ledger again."""
         self._listeners.append(callback)
 
     def remove_listener(self, callback: Callable[[Operation], None]) -> None:
@@ -193,8 +195,19 @@ class LedgerService:
         self._guards.append(guard)
 
     def _refresh(self) -> None:
+        known = len(self.journal.operations)
         if self.journal.refresh():
             self._clear_cache()
+        else:  # tell this process's screens what another process saved
+            for op in self.journal.operations[known:]:
+                self._tell(op)
+
+    def _tell(self, op: Operation) -> None:
+        for listener in list(self._listeners):
+            try:
+                listener(op)
+            except Exception:  # a listener must not fail a saved change
+                logger.exception("Ledger listener failed")
 
     def _parsed(self, kind: str, model: Type[M]) -> Dict[str, M]:
         version = len(self.journal.operations)
@@ -230,7 +243,7 @@ class LedgerService:
             summary: Union[str, Callable[[Dict[str, Any]], str]] = "", request_id: Optional[str] = None,
             payload: Any = None, entity: str = "ledger", action: str = "update") -> Outcome:
         """Apply one operation completely or not at all."""
-        with self.journal.lock:
+        with self.journal.exclusive():
             self._refresh()
             mark = fingerprint([name, payload]) if request_id else None
             earlier = self.journal.by_request.get(request_id) if request_id else None
@@ -260,11 +273,7 @@ class LedgerService:
             self.journal.append(op)
             self._book = (len(self.journal.operations), book)
             self._audit(op, entity, action)
-            for listener in list(self._listeners):
-                try:
-                    listener(op)
-                except Exception:  # a listener must not fail a saved change
-                    logger.exception("Ledger listener failed")
+            self._tell(op)
             return Outcome(result, op.id)
 
     @staticmethod
@@ -351,6 +360,26 @@ class LedgerService:
         return self.run("void", change, summary=f"Removed transaction {transaction_id}", request_id=request_id,
                         payload=transaction_id, action="delete")
 
+    def receive(self, transaction_id: str, lines: Optional[Dict[str, int]] = None, *,
+                request_id: Optional[str] = None) -> Outcome:
+        """Confirm that ordered copies arrived (``line id -> copies``; default: everything)."""
+        def change(draft: Draft) -> Dict[str, Any]:
+            tx = draft.get("tx", transaction_id, Transaction)
+            known = {line.id: line for line in tx.lines}
+            wanted = {line.id: line.expected for line in tx.lines} if lines is None else lines
+            for line_id, count in wanted.items():
+                if line_id not in known:
+                    raise NotFoundError(f"line {line_id} not found")
+                if not 0 <= count <= known[line_id].expected:
+                    raise ConflictError(f"only {known[line_id].expected} copies of line {line_id} are still expected")
+                known[line_id].expected -= count
+            if any(wanted.values()):
+                draft.put_transaction(tx)
+            return {"id": tx.id, "copies": sum(wanted.values())}
+
+        return self.run("receive", change, summary=lambda r: f"{r['copies']} ordered copies arrived",
+                        request_id=request_id, payload=[transaction_id, lines])
+
     def prepare(self, draft: Draft, data: TransactionInput, *, old: Optional[Transaction] = None,
                 allow_duplicate: bool = False) -> Transaction:
         """Turn an input into a transaction: exact amounts, line ids, lots oldest first."""
@@ -370,7 +399,11 @@ class LedgerService:
             line_id = given.id
             if line_id is None:
                 line_id, next_line = str(next_line), next_line + 1
-            lines.append(Line(id=line_id, item=given.item, quantity=given.quantity,
+            before = previous.get(line_id)
+            expected = given.expected
+            if expected is None:
+                expected = min(before.expected, given.quantity) if before else 0
+            lines.append(Line(id=line_id, expected=expected, arrived=before.arrived if before else [], item=given.item, quantity=given.quantity,
                               amount=self._line_amount(given, data.currency), sources=given.sources or [],
                               unknown_quantity=given.unknown_quantity or 0, reason=given.reason, label=given.label,
                               link=given.link))

@@ -23,6 +23,7 @@ LEDGER_SCOPE_TABLE = {
     ("GET", "/api/v1/ledger/transactions/{transaction_id}"): "read",
     ("PUT", "/api/v1/ledger/transactions/{transaction_id}"): "write",
     ("DELETE", "/api/v1/ledger/transactions/{transaction_id}"): "write",
+    ("POST", "/api/v1/ledger/transactions/{transaction_id}/receive"): "write",
     ("GET", "/api/v1/ledger/lots"): "read",
     ("GET", "/api/v1/ledger/balance"): "read",
     ("GET", "/api/v1/ledger/operations"): "read",
@@ -38,6 +39,8 @@ LEDGER_SCOPE_TABLE = {
     ("GET", "/api/v1/openings"): "read",
     ("POST", "/api/v1/openings"): "write",
     ("POST", "/api/v1/openings/suggest"): "write",
+    ("GET", "/api/v1/openings/scan-target"): "read",
+    ("PUT", "/api/v1/openings/scan-target"): "write",
     ("POST", "/api/v1/openings/assign"): "write",
     ("POST", "/api/v1/openings/cards/move"): "write",
     ("POST", "/api/v1/openings/cards/release"): "write",
@@ -48,6 +51,9 @@ LEDGER_SCOPE_TABLE = {
     ("PATCH", "/api/v1/openings/{opening_id}"): "write",
     ("DELETE", "/api/v1/openings/{opening_id}"): "write",
     ("PUT", "/api/v1/openings/{opening_id}/packs/{pack}"): "write",
+    ("POST", "/api/v1/openings/{opening_id}/packs/take-out"): "write",
+    ("POST", "/api/v1/openings/{opening_id}/packs/put-back"): "write",
+    ("POST", "/api/v1/openings/{opening_id}/prices"): "write",
     ("POST", "/api/v1/openings/{opening_id}/contents"): "write",
     ("POST", "/api/v1/openings/{opening_id}/finish"): "write",
     ("POST", "/api/v1/openings/{opening_id}/reopen"): "write",
@@ -110,7 +116,7 @@ def test_a_box_from_purchase_to_settlement(api):
     assert refused.status_code == 422 and refused.json()["detail"]["fields"] == ["packs_per_box", "cards_per_pack"]
     opened = ok(api("POST", "/openings", {"product_id": product_id, "date": "2026-12-05", "packs": 2,
                                           "cards_per_pack": 2}), 201)["opening"]
-    assert opened["packs"] == {"total": 2, "done": 0, "unopened": 2, "current": 1, "cards_per_pack": 2, "started": []}
+    assert opened["packs"] == {"total": 2, "taken_out": 0, "done": 0, "unopened": 2, "current": 1, "cards_per_pack": 2, "started": []}
 
     cards = [{"card": dump(card(n)), "source_ref": f"s{n}"} for n in (1, 2, 3)]
     preview = ok(api("POST", "/openings/suggest", {"cards": cards}))["suggestions"]
@@ -128,7 +134,7 @@ def test_a_box_from_purchase_to_settlement(api):
     early = api("POST", f"/openings/{opened['id']}/finish", {})
     assert early.status_code == 409 and early.json()["detail"] == {
         "code": "not_all_recorded", "message": "not recorded yet: 1 card from recorded packs", "packs": 0, "cards": 1}
-    done = ok(api("POST", f"/openings/{opened['id']}/finish", {"accept_unrecorded": True}))["opening"]
+    done = ok(api("POST", f"/openings/{opened['id']}/finish", {"accept_missing_cards": True}))["opening"]
     assert (done["status"], done["cost"]["recorded_cards"], done["cost"]["not_recorded_cards"]) == ("finished", "6.75", "2.25")
     assert ok(api("GET", "/ledger/balance", scope="read"))["difference"] == "0.00"
     released = ok(api("POST", "/openings/cards/release", {"cards": ["s1", "s2"]}))
@@ -137,6 +143,49 @@ def test_a_box_from_purchase_to_settlement(api):
     assert undone["undone_operation_id"] == released["operation_id"]
     assert ok(api("DELETE", f"/openings/{opened['id']}"))["id"] == opened["id"]
     assert api("GET", f"/openings/{opened['id']}").status_code == 404
+
+
+def test_orders_packs_and_the_chosen_box_over_http(api):
+    product_id = ok(api("POST", "/sealed/products", {"name": "Test Box", "type": "booster_box", "set_codes": ["TDE"],
+                                                     "packs_per_box": 3, "cards_per_pack": 2}), 201)["product"]["product"]["id"]
+    ok(api("POST", f"/sealed/products/{product_id}/stock", {"quantity": 2, "date": "2026-12-01", "total": "18.00"}), 201)
+    one = {"card": dump(card(1)), "source_ref": "s1"}
+    [asked] = ok(api("POST", "/openings/suggest", {"cards": [one]}))["suggestions"]
+    assert asked["decision"] == "none" and asked["closed_products"][0]["product_id"] == product_id
+    opening = ok(api("POST", "/openings", {"product_id": product_id, "date": "2026-12-05"}), 201)["opening"]["id"]
+    bought = ok(api("POST", "/ledger/transactions", {"type": "buy", "date": "2026-12-06", "counterparty": "Shop", "lines": [
+        {"item": dump(card(1).item()), "quantity": 2, "amount": "1.00", "expected": 2}]}), 201)["transaction"]
+    [asked] = ok(api("POST", "/openings/suggest", {"cards": [one]}))["suggestions"]
+    assert (asked["decision"], asked["preselected"], asked["orders"][0]["copies"]) == ("choose", "order", 2)
+
+    assert ok(api("PUT", "/openings/scan-target", {"opening_id": opening}))["opening_id"] == opening
+    preview = ok(api("POST", "/openings/suggest", {"cards": [one]}))
+    assert preview["scanning_into"] == opening and preview["suggestions"][0]["decision"] == "auto"
+    assert ok(api("POST", "/openings/assign", {"cards": [one]}))["results"][0]["status"] == "assigned"
+    lot = asked["orders"][0]["lot_id"]
+    ok(api("POST", "/openings/cards/release", {"cards": ["s1"], "order_lot_id": lot}))
+    [lot] = ok(api("GET", "/ledger/lots", scope="read", kind="card"))["lots"]
+    assert (lot["expected"], lot["estimated"]) == (1, False)
+    received = ok(api("POST", f"/ledger/transactions/{bought['id']}/receive", {}))
+    assert received["transaction"]["lines"][0]["expected"] == 0
+
+    ok(api("POST", "/openings/assign", {"cards": [{**one, "source_ref": "s2", "value": "2.00"},
+                                                  {"card": dump(card(2)), "source_ref": "s3"}]}))
+    named = ok(api("PATCH", f"/openings/{opening}", {"name": "Box 2"}))["opening"]
+    assert named["name"] == "Box 2" and [p["estimated"] for p in named["pulls"]] == [False, True]
+    assert named["cost"]["estimated_value"] == "2.00" and named["cost"]["shared_by"] == "value"
+    assert named["result"] == {"currency": "EUR", "pulled_value": "2.00", "opened_packs_cost": "3.00", "difference": "-1.00",
+                               "to_cover": "7.00", "uncertain_cards": 1}
+    out = ok(api("POST", f"/openings/{opening}/packs/take-out", {"packs": 1}))["opening"]
+    assert (out["packs"]["taken_out"], out["packs"]["total"], out["cost"]["taken_packs"]) == (1, 2, "3.00")
+    assert len(out["taken_packs"]) == 1 and len(out["pulls"]) == 2
+    back = ok(api("POST", f"/openings/{opening}/packs/put-back", {"packs": 1}))["opening"]
+    assert back["packs"]["taken_out"] == 0
+    assert ok(api("POST", f"/openings/{opening}/prices", {}))["operation_id"] is None
+    done = ok(api("POST", f"/openings/{opening}/finish", {"packs_left": "keep_sealed"}))["opening"]
+    assert done["packs"]["taken_out"] == 2 and done["cost"]["not_recorded_cards"] == "0.00"
+    assert ok(api("GET", "/openings/scan-target", scope="read"))["opening_id"] is None
+    assert api("POST", f"/openings/{opening}/prices", {}).status_code == 409
 
 
 def test_transactions_and_errors_over_http(api):

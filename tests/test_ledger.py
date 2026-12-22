@@ -12,7 +12,7 @@ from src.services.ledger.journal import JournalError
 from src.services.ledger.model import Transaction
 from src.services.ledger.money import MoneyError, convert, format_amount, parse_amount, portion, split
 from src.services.ledger.service import ConflictError, LedgerService, NotFoundError
-from src.services.sealed.openings import IncompleteOpening, OpeningChange
+from src.services.sealed.openings import FinishOpening, IncompleteOpening, OpeningChange
 from tests.ledger_helpers import card, line, thing, tx, world  # noqa: F401
 
 # ------------------------------------------------------------------------------ money
@@ -281,14 +281,15 @@ def _check(world):
     assert book.balance()["acquired"] == paid
     for view in world.openings.views():
         came.update(pull.item.key for pull in view.pulls)
+        packs = [p for p in view.pulls if p.whole_unit]
         result, progress = view.result, view.result.progress
-        assert progress.recorded == len(view.pulls)
+        assert progress.recorded == len(view.pulls) - len(packs) and progress.units_taken == len(packs)
         assert progress.expected == progress.recorded + progress.cards_not_recorded \
             + progress.units_unopened * progress.unit_size
         if result.cost is not None:
-            assert result.recorded_cost + result.unopened_cost + result.unrecorded_cost == result.cost
+            assert result.recorded_cost + result.unopened_cost + result.unrecorded_cost + result.taken_cost == result.cost
             refunded = sum(book.lots[p.id].refunded for p in view.pulls)
-            assert sum(view.costs.values()) + refunded == result.recorded_cost
+            assert sum(view.costs.values()) + refunded == result.recorded_cost + result.taken_cost
     kept = Counter()
     for lot in book.lots.values():
         assert 0 <= lot.remaining <= lot.quantity
@@ -352,6 +353,16 @@ def test_quantity_and_money_are_conserved_through_any_sequence(world, seed):
                     lambda: world.openings.correct_card(some[0], value="3.21"),
                     lambda: world.openings.set_pack(source.transaction.id, rng.randrange(1, 4))])()
 
+    def packs():
+        view = pick(world.openings.views())
+        if view:
+            opening_id = view.transaction.id
+            rng.choice([lambda: world.openings.take_packs(opening_id, rng.randrange(1, 3)),
+                        lambda: world.openings.take_packs(opening_id, 1),
+                        lambda: world.openings.return_packs(opening_id, 1),
+                        lambda: world.openings.finish(opening_id, FinishOpening(
+                            packs_left=rng.choice(["keep_sealed", "given_away"]), accept_missing_cards=True))])()
+
     def end():
         view = pick(world.openings.views())
         if view:
@@ -373,7 +384,7 @@ def test_quantity_and_money_are_conserved_through_any_sequence(world, seed):
             world.ledger.update(entry.id, tx("buy", *rows))
 
     steps = [buy, buy, sell, sell_pull, refund, lose, stock, stock, open_box, open_box, scan, scan, scan, scan,
-             correct, correct, end, undo, undo_any, edit]
+             correct, correct, packs, packs, end, undo, undo_any, edit]
     done = Counter()
     for _ in range(140):
         step = rng.choice(steps)
@@ -384,7 +395,7 @@ def test_quantity_and_money_are_conserved_through_any_sequence(world, seed):
         except (LedgerError, ConflictError, NotFoundError, IncompleteOpening):
             assert world.ledger.journal.records == before  # refused means untouched
         _check(world)
-    assert not {"scan", "open_box", "correct", "undo", "buy"} - set(done), done
+    assert not {"scan", "open_box", "correct", "undo", "buy", "packs"} - set(done), done
     fresh = LedgerService(world.path)
     assert fresh.book().balance() == world.ledger.book().balance()
     assert fresh.journal.records == world.ledger.journal.records

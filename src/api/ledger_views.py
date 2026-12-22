@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from src.services.ledger.book import Lot, UnitProgress
 from src.services.ledger.model import ItemRef, Pull, Transaction, Valuation
-from src.services.ledger.money import BASE_CURRENCY, format_amount
+from src.services.ledger.money import BASE_CURRENCY, format_amount, portion
 from src.services.sealed.events import OpeningEvent
 from src.services.sealed.matching import Suggestion
 from src.services.sealed.openings import AssignResult, OpeningView
@@ -68,6 +68,8 @@ class LotOut(BaseModel):
     remaining_cost: Optional[str]
     currency: str = BASE_CURRENCY
     cost_status: Literal["known", "provisional", "unknown"]
+    estimated: bool  # a pulled card without a price: its cost rests on the median of the priced cards
+    expected: int  # ordered copies not confirmed as received
     unknown_reason: Optional[str]
 
     @classmethod
@@ -75,7 +77,8 @@ class LotOut(BaseModel):
         status = "unknown" if lot.cost is None else "provisional" if lot.provisional else "known"
         return cls(id=lot.id, item=lot.item, date=lot.date, origin=lot.origin, transaction_id=lot.transaction_id,
                    quantity=lot.quantity, remaining=lot.remaining, cost=eur(lot.cost),
-                   remaining_cost=eur(lot.remaining_cost), cost_status=status,
+                   remaining_cost=eur(lot.remaining_cost), cost_status=status, estimated=lot.estimated,
+                   expected=lot.expected,
                    unknown_reason=lot.unknown_reason if lot.cost is None else None)
 
 
@@ -95,6 +98,7 @@ class LineOut(BaseModel):
     reason: Optional[str]
     label: str
     link: Dict[str, str]
+    expected: int  # ordered copies not confirmed as received
 
 
 class ExtraOut(BaseModel):
@@ -134,7 +138,7 @@ class TransactionOut(BaseModel):
                 id=line.id, item=line.item, quantity=line.quantity, amount=money(line.amount),
                 lot_id=lot_id if lot_id in lots else None, unknown_quantity=line.unknown_quantity, reason=line.reason,
                 sources=[SourceOut(lot=s.lot, quantity=s.quantity) for s in line.sources], label=line.label,
-                link=line.link))
+                link=line.link, expected=line.expected))
         return cls(id=tx.id, revision=tx.revision, type=tx.type, date=tx.date, currency=tx.currency,
                    fx_rate=tx.fx_rate, lines=lines,
                    extras=[ExtraOut(kind=e.kind, amount=money(e.amount), note=e.note) for e in tx.extras],
@@ -265,7 +269,8 @@ class PackOut(BaseModel):
 
 
 class PacksOut(BaseModel):
-    total: Optional[int]
+    total: Optional[int]  # without the packs taken out
+    taken_out: int  # unopened packs that are now loose packs in stock (or sold)
     done: int
     unopened: Optional[int]
     current: Optional[int]  # where the next card goes; null: every pack is full
@@ -281,17 +286,45 @@ class CardCountOut(BaseModel):
 
 
 class OpeningCostOut(BaseModel):
-    """``total`` = ``recorded_cards`` + ``unopened_packs`` + ``not_recorded_cards``."""
+    """``total`` = ``recorded_cards`` + ``unopened_packs`` + ``not_recorded_cards`` + ``taken_packs``."""
 
     currency: str = BASE_CURRENCY
     total: Optional[str]
     recorded_cards: Optional[str]
     unopened_packs: Optional[str]
     not_recorded_cards: Optional[str]
+    taken_packs: Optional[str]
     provisional: bool
     method: Literal["value", "equal"]
+    shared_by: Literal["value", "equal"]  # "equal" also when no card has a price
     cards_without_price: int
+    estimated_value: Optional[str]  # assumed for each card without a price (median); null: not needed
     cards_with_low_confidence: int
+
+
+class OpeningResultOut(BaseModel):
+    """Is it worth it so far? Opening-day values against the cost of the packs opened."""
+
+    currency: str = BASE_CURRENCY
+    pulled_value: str  # cards with a known price only
+    opened_packs_cost: Optional[str]
+    difference: Optional[str]  # pulled_value - opened_packs_cost
+    to_cover: Optional[str]  # still missing until the cards are worth the whole product
+    uncertain_cards: int  # without a price, or with one of low confidence
+
+    @classmethod
+    def of(cls, view: OpeningView) -> "OpeningResultOut":
+        result, progress = view.result, view.result.progress
+        pulled = sum(p.valuation.amount or 0 for p in view.pulls if p.valuation)
+        opened = to_cover = None
+        if result.cost is not None:
+            whole = result.cost - (result.taken_cost or 0)
+            to_cover = max(0, whole - pulled)
+            total = progress.units_total
+            opened = whole if not total else portion(whole, total, 0, progress.units_started)
+        return cls(pulled_value=eur(pulled), opened_packs_cost=eur(opened), to_cover=eur(to_cover),
+                   difference=None if opened is None else eur(pulled - opened),
+                   uncertain_cards=result.unpriced_cards + result.low_confidence_cards)
 
 
 class PullOut(BaseModel):
@@ -303,15 +336,16 @@ class PullOut(BaseModel):
     assigned_by: Literal["auto", "owner", "agent", "checklist"]
     reasons: List[str]
     value: Optional[PriceOut]
+    estimated: bool = False  # no price that day: value and cost share are assumed (median)
     cost: Optional[str] = None
     sold: bool = False
     created_at: str
 
     @classmethod
-    def of(cls, pull: Pull, cost: Optional[int] = None, sold: bool = False) -> "PullOut":
+    def of(cls, pull: Pull, cost: Optional[int] = None, sold: bool = False, estimated: bool = False) -> "PullOut":
         return cls(id=pull.id, opening_id=pull.opening_id, item=pull.item, pack=pull.unit, source_ref=pull.source_ref,
                    assigned_by=pull.assigned_by, reasons=pull.reasons, value=PriceOut.of(pull.valuation),
-                   cost=eur(cost), sold=sold, created_at=pull.created_at)
+                   cost=eur(cost), sold=sold, estimated=estimated, created_at=pull.created_at)
 
 
 class ContentOut(BaseModel):
@@ -335,11 +369,13 @@ class OpeningOut(BaseModel):
     cards: CardCountOut
     fixed: Optional[PackOut]  # fixed contents and promos; null if the product has none
     cost: OpeningCostOut
+    result: OpeningResultOut
 
 
 class OpeningDetail(OpeningOut):
     contents: List[ContentOut]  # the list of fixed contents, to tick off
     pulls: List[PullOut]
+    taken_packs: List[PullOut]
 
 
 def opening_out(view: OpeningView, detail: bool = False) -> OpeningOut:
@@ -350,7 +386,7 @@ def opening_out(view: OpeningView, detail: bool = False) -> OpeningOut:
         id=tx.id, product_id=plan.get("product_id"), name=plan.get("product_name") or "", type=plan.get("product_type"),
         language=plan.get("language"), set_codes=plan.get("set_codes") or [], opened_on=tx.date, status=status,
         finished_on=info.finished_on,
-        packs=PacksOut(total=progress.units_total, done=progress.units_done, unopened=progress.units_unopened,
+        packs=PacksOut(total=progress.units_total, taken_out=progress.units_taken, done=progress.units_done, unopened=progress.units_unopened,
                        current=progress.current_unit, cards_per_pack=progress.unit_size,
                        started=[PackOut.of(u) for u in progress.units]),
         cards=CardCountOut(recorded=progress.recorded, expected=progress.expected, left=progress.cards_left,
@@ -358,9 +394,11 @@ def opening_out(view: OpeningView, detail: bool = False) -> OpeningOut:
         fixed=None if info.fixed_total == 0 and not progress.fixed.count else PackOut.of(progress.fixed),
         cost=OpeningCostOut(total=eur(result.cost), recorded_cards=eur(result.recorded_cost),
                             unopened_packs=eur(result.unopened_cost), not_recorded_cards=eur(result.unrecorded_cost),
-                            provisional=result.provisional, method=info.method,
+                            taken_packs=eur(result.taken_cost), provisional=result.provisional, method=info.method,
+                            shared_by="value" if result.by_value else "equal", estimated_value=eur(result.estimate),
                             cards_without_price=result.unpriced_cards,
-                            cards_with_low_confidence=result.low_confidence_cards))
+                            cards_with_low_confidence=result.low_confidence_cards),
+        result=OpeningResultOut.of(view))
     if not detail:
         return OpeningOut(**fields)
     ticked: Dict[str, int] = {}
@@ -370,7 +408,9 @@ def opening_out(view: OpeningView, detail: bool = False) -> OpeningOut:
     return OpeningDetail(**fields, contents=[
         ContentOut(slot=e["slot"], item=e["item"], quantity=e["quantity"], recorded=ticked.get(e["slot"], 0))
         for e in plan.get("fixed_cards") or []],
-        pulls=[PullOut.of(p, view.costs[p.id], view.sold[p.id]) for p in view.pulls])
+        pulls=[PullOut.of(p, view.costs[p.id], view.sold[p.id], p.id in view.estimated)
+               for p in view.pulls if not p.whole_unit],
+        taken_packs=[PullOut.of(p, view.costs[p.id], view.sold[p.id]) for p in view.pulls if p.whole_unit])
 
 
 class OpeningList(BaseModel):
@@ -398,15 +438,37 @@ class RejectionOut(BaseModel):
     reason: str
 
 
+class OrderedCopyOut(BaseModel):
+    lot_id: str  # send it as ``order_lot_id`` to say "it is this one"
+    transaction_id: str
+    name: str
+    date: str
+    copies: int
+    likelihood: float
+
+
+class ClosedProductOut(BaseModel):
+    """Still marked as sealed, but could contain the card. Ask "Did you open it?" once, then start the opening."""
+
+    product_id: str
+    name: str
+    language: Optional[str]
+    copies: int
+    lot_id: str
+
+
 class SuggestionOut(BaseModel):
     source_ref: Optional[str]
-    decision: Literal["auto", "choose", "none", "assigned"]
+    decision: Literal["auto", "choose", "none", "assigned", "from_order"]
     opening_id: Optional[str]
     pack: Optional[int]
     pull_id: Optional[str]
     reasons: List[str]
     candidates: List[CandidateOut]
     rejected: List[RejectionOut]
+    orders: List[OrderedCopyOut]  # also expected from an order, whatever the decision is
+    preselected: Optional[Literal["opening", "order"]]  # the likelier answer when the decision is "choose"
+    closed_products: List[ClosedProductOut]
 
     @classmethod
     def of(cls, found: Suggestion, source_ref: Optional[str]) -> "SuggestionOut":
@@ -416,16 +478,26 @@ class SuggestionOut(BaseModel):
                                             reasons=c.reasons, cautions=c.cautions, packs_unopened=c.units_unopened,
                                             cards_left=c.cards_left) for c in found.candidates],
                    rejected=[RejectionOut(opening_id=r.opening_id, name=r.name, reason=r.reason)
-                             for r in found.rejected])
+                             for r in found.rejected],
+                   orders=[OrderedCopyOut(lot_id=o.lot_id, transaction_id=o.transaction_id, name=o.name, date=o.date,
+                                          copies=o.copies, likelihood=o.likelihood) for o in found.orders],
+                   preselected=found.preselected,
+                   closed_products=[ClosedProductOut(product_id=c.product_id, name=c.name, language=c.language,
+                                                     copies=c.copies, lot_id=c.lot_id) for c in found.closed])
+
+
+class ScanTargetOut(BaseModel):
+    opening_id: Optional[str]
 
 
 class SuggestionList(BaseModel):
+    scanning_into: Optional[str]  # the remembered choice that was used
     suggestions: List[SuggestionOut]  # same order as the request
 
 
 class AssignResultOut(BaseModel):
     source_ref: Optional[str]
-    status: Literal["assigned", "already_assigned", "needs_choice", "ordinary"]
+    status: Literal["assigned", "already_assigned", "from_order", "needs_choice", "ordinary"]
     opening_id: Optional[str]
     pack: Optional[int]
     pull_id: Optional[str]
@@ -459,7 +531,7 @@ class EventOperation(BaseModel):
 
 
 class OpeningEventOut(BaseModel):
-    type: Literal["hello", "opening.changed", "cards.unassigned", "resync"]
+    type: Literal["hello", "opening.changed", "cards.unassigned", "scan_target.changed", "resync"]
     seq: Optional[int] = None
     operation: Optional[EventOperation] = None
     openings: List[OpeningOut] = []
@@ -468,17 +540,22 @@ class OpeningEventOut(BaseModel):
     changed: List[PullOut] = []
     released: List[PullOut] = []
     unassigned: List[AssignResultOut] = []
+    scanning_into: Optional[str] = None  # for scan_target.changed; null: no product chosen
 
 
 def event_out(event: OpeningEvent, views: List[OpeningView]) -> OpeningEventOut:
     costs = {pull_id: cost for view in views for pull_id, cost in view.costs.items()}
     sold = {pull_id: value for view in views for pull_id, value in view.sold.items()}
+    estimated = {pull_id for view in views for pull_id in view.estimated}
 
     def pulls(rows: List[Dict[str, Any]]) -> List[PullOut]:
-        return [PullOut.of(Pull(**row), costs.get(row["id"]), sold.get(row["id"], False)) for row in rows]
+        return [PullOut.of(Pull(**row), costs.get(row["id"]), sold.get(row["id"], False),
+                           row["id"] in estimated) for row in rows]
 
     found = {view.transaction.id for view in views}
     return OpeningEventOut(
         type=event.type, seq=event.seq, operation=event.operation, openings=[opening_out(v) for v in views],
         removed_opening_ids=[i for i in event.opening_ids if i not in found], assigned=pulls(event.assigned),
-        changed=pulls(event.changed), released=pulls(event.released), unassigned=event.data or [])
+        changed=pulls(event.changed), released=pulls(event.released),
+        unassigned=event.data if event.type == "cards.unassigned" else [],
+        scanning_into=event.data if event.type == "scan_target.changed" else None)
