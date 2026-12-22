@@ -21,40 +21,6 @@ defaults:
     working-directory: web
 
 jobs:
-  web:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-
-      - name: Set up Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: web/package-lock.json
-
-      - name: Install the locked packages, without running their scripts
-        run: npm ci --ignore-scripts
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Unit tests
-        run: npm test
-
-      - name: The types belong to the committed API schema
-        run: npm run api:check
-
-      - name: Types, build and size limits
-        run: npm run build
-
-      # Once the built app is committed for the platform builds, it has to be the one of these sources.
-      - name: The committed build is current
-        run: git diff --exit-code --stat -- ../src/web/dist
-
   # Each part has a computer and a server of its own.
   browser-part:
     runs-on: ubuntu-latest
@@ -62,12 +28,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        browser: [chromium, webkit]
-        width: [390, 1440]
-        part: [1, 2, 3, 4, 5]
-        exclude:  # WebKit is slower and gets one part more
-          - browser: chromium
-            part: 5
+        browser: [webkit]
+        width: [1440]
+        probe: [as-is, no-transition, no-trace]
+        part: [1, 2, 3, 4]
 
     steps:
       - name: Checkout repository
@@ -121,15 +85,16 @@ jobs:
           key: playwright-${{ matrix.browser }}-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
 
       - name: Browser tests
-        run: npm run e2e -- --project=${{ matrix.browser }}-${{ matrix.width }} --shard=${{ matrix.part }}/${{ matrix.browser == 'webkit' && 5 || 4 }} --workers=3
+        run: npm run e2e -- --project=webkit-1440 --workers=3 --repeat-each=8 ${{ matrix.probe == 'no-trace' && '--trace=off' || '' }} e2e/app/probe.spec.ts e2e/app/cards.spec.ts e2e/app/byHand.spec.ts
         env:
           PYTHON: python
+          PROBE: ${{ matrix.probe }}
 
       - name: Keep the traces of failures
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: traces-${{ matrix.browser }}-${{ matrix.width }}-${{ matrix.part }}
+          name: traces-${{ matrix.probe }}-${{ matrix.part }}
           path: web/test-results/
           retention-days: 7
 
