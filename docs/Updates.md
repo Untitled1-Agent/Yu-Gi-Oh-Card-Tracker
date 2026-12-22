@@ -1,0 +1,107 @@
+# Automatic updates
+
+The app fetches public data by itself, in the background, one job at a time. Nothing has to be started by
+hand. Old data stays in use whenever a download fails.
+
+| Job | Source | When | Where |
+| --- | --- | --- | --- |
+| Cardmarket prices (EUR) | Cardmarket's public price guide and product files | Once a night: between 04:00 and 04:45 German time (each installation has its own minute), then hourly until the new file is there. The two product lists only together with a new price file | `data/prices/raw/cardmarket/<date>.json.gz` |
+| Exchange rates | European Central Bank, last 90 days | Daily | `data/prices/rates.json` |
+| Older US prices (needs py7zr from `requirements.txt`; the ready-made builds have it, see `THIRD-PARTY.txt`) | TCGCSV's archive, one day per week since February 2024 (about 150 files, 500 MB in all), and the exchange rates of that time | Once, after the first own day; never a file twice; not with less than 2 GB free | like the TCGplayer prices, about 40 MB; `data/prices/archive.json` lists the fetched days |
+| TCGplayer prices (USD) | TCGCSV, one small file per set | Checked every 6 hours, fetched once a day | `data/prices/raw/tcgplayer/<date>.json.gz` |
+| TCGplayer product list | TCGCSV, one small file per set | Weekly | `data/sources/tcgplayer_products.json.gz` |
+| Set lists, regional codes, release dates | Yugipedia, one listing (about 18 requests) and the pages that changed | Daily; the first time some minutes, about 100 requests | `data/sources/yugipedia_sets.json.gz` |
+| New sets, cards, artworks and rarities | YGOPRODeck, one version question; the set list and one file per card database language only when the version changed. Yugipedia for changed names and stats, ten cards per request | Daily | `data/db/`, see [Catalog.md](Catalog.md) |
+| Ban lists: TCG, OCG, Goat, Genesys points | YGOPRODeck, three requests; Konami for the Genesys page and, only if the TCG list is new, for its date | Weekly | `data/banlists/` |
+| Values of cards and collections | nobody, works with the files above | After every change, at most once an hour, and once on a new day | `data/prices/`, see [Prices.md](Prices.md) |
+
+After a start the app waits one to five minutes and then catches up on everything that is overdue. Prices are
+collected for **all** products, owned or not, so that a card bought later has its history. A Cardmarket day
+that was missed cannot be fetched again: the files only exist for one day.
+
+## Rules
+
+- **Sanity checks.** A price file in which fewer than half of the products have a price is never a recorded day,
+  for no source and however often it comes; the day is listed in `missing_days`. A download with more than 5 % fewer entries than the last good one or in an
+  unknown format is refused, and so is one dated in the future. Refused price files are kept in
+  `data/prices/raw/refused/`. If a price file keeps its smaller size on three days without a normal one in between, it is
+  believed: that day and the two held back are recorded, marked with `smaller_than`. Until then `GET /api/v1/updates`
+  shows it under the source as `smaller`.
+- **Ban lists.** A new list is refused if it is empty or not understood, has fewer than 100 (TCG), 90 (OCG), 40 (Goat) or
+  300 (Genesys) cards, or less than 80 % of the cards of the newest one, or if more than 10 % of the Genesys names are not
+  in the card database. TCG and Goat need their date. No source gives one for OCG and Genesys: these lists are saved under
+  the day they were first seen, with `"date_is": "seen"`. The same content again makes no new list. A refused list is an
+  error of the job, which tries again after a day; the Updates page shows it, and one press uses it all the same. Every
+  change can be undone under "What changed", and an undone list does not return by itself.
+- **Politeness.** Requests carry the app's name and the repository address (`contact`, configurable), never a
+  browser's name. There is a pause between requests and unchanged files are not downloaded again. After an error the
+  source is left alone for 15 minutes, doubling up to 6 hours (1 hour without a connection), and for a day after a
+  refusal. A refusal therefore costs that day's Cardmarket prices, even if it was a short one. An app that dies during a
+  job counts as a failure too, and a finished download is not fetched again after a crash.
+- **One process per data folder.** A second app on the same folder waits (`data/sources/updates.lock`, shown as
+  `other_process`) and finds the work done. If the first one crashed, the second takes over after three minutes. An app
+  that cannot write to the folder for 90 seconds stops its job.
+  `GET /api/v1/updates` still answers then and names the reason in `problem`. One limit: if a network drive stops
+  answering altogether, the app can hang when it is closed and has to be ended by force.
+- **One name and one spacing.** The first download of a card database, the set list and the pages of precon decks go through the same
+  place as the daily jobs (`src/services/sources.py`), so they share the name, the pauses and a refusal.
+- **Pages fetched on request** (a deck from YGOPRODeck, a price page) use the same honest name. A site that
+  refuses it is not asked again for a day, and the app says so.
+- **Currencies are never mixed.** Every file has one currency. Rates are kept by day; for a weekend the last rate
+  before it is used, but none older than 7 days.
+- **Privacy.** Cardmarket's data is for this installation only. Do not publish `data/prices/` or `data/sources/`.
+- **History.** Each collected day is one entry in the audit log, by the actor "automatic updates".
+
+## Switches
+
+`config.json`, or `PATCH /api/v1/updates`:
+
+```json
+{"updates": {"enabled": true, "catalog": true, "contact": "https://github.com/...", "sources": {"cardmarket": true, "tcgcsv": true, "ecb": true, "ygoprodeck": true, "yugipedia": true, "konami": true}, "thin_prices_after_days": 0}}
+```
+
+`OPENYUGI_AUTO_UPDATES=off` in the environment stops every job, also "run now" (409 with the reason), for example for a
+second copy of the app. Pages that a user asks for (a deck, a price page) are still fetched. With
+`"enabled": false` in the settings, "run now" still works.
+
+`catalog`: the two jobs for the card database. Without it, prices still come, and the card database only changes when you
+ask for it.
+
+`thin_prices_after_days`: see "Space" in [Prices.md](Prices.md).
+
+When the app stops, waiting edits are saved first. Then the running job gets a stop signal and ends at its next safe
+point: no file is half written, and the job starts again after the next start.
+
+## API
+
+`GET /api/v1/updates` (status), `PATCH /api/v1/updates` (switches, admin), `POST /api/v1/updates/run` (admin),
+`GET /api/v1/updates/prices` (collected days, gaps, space used, newest rate).
+
+The card database: `GET /api/v1/updates/catalog` (summary), `GET` and `POST /updates/catalog/questions` (open questions and
+their answers), `GET /updates/catalog/left-out` (what was neither taken over nor asked about, with the reason: not
+released yet, not confirmed, an own change that stays, no real rarity), `GET /updates/catalog/announced`, `GET /updates/catalog/doubts` (codes whose rarities may be
+incomplete), `GET /updates/catalog/runs`, `GET /updates/catalog/runs/{id}` (what
+changed) and `POST /updates/catalog/runs/{id}/undo`. Corrections of existing entries: `GET /updates/catalog/repair`
+(last result and grouped questions), `POST /updates/catalog/repair/answers`, `GET /updates/catalog/repairs[/{id}]` and
+`POST /updates/catalog/repairs/{id}/undo`. Every answer has an
+`undo_id`; `POST /updates/catalog/answers/{undo_id}/undo` opens its questions again and takes back what the answer
+changed. Cards that were changed since stay and are counted (`kept`). Answers and undo need `admin`. An answer given while the catalog is being
+checked has `waiting`; with `soon` a further check follows at once and carries out the waiting answers one after the other.
+See `/api/docs`.
+
+Ban lists: `GET /updates/ban-lists` (what was changed, and refused lists), `GET /updates/ban-lists/{id}` (card by card),
+`POST /updates/ban-lists/{id}/undo` and `POST /updates/ban-lists/{id}/take-over` for a refused one (admin).
+
+## Files
+
+One file per source and day, one list per value; position *n* of every list is the same product:
+
+```json
+{"schema_version": 1, "source": "cardmarket", "date": "2026-01-31", "currency": "EUR", "published_at": "...",
+ "fetched_at": "...", "columns": {"product": [1, 2], "low": [0.5, null], "trend": [0.75, 2.0]}}
+```
+
+`null` means "no price published". The exchange rates come from the European Central Bank, which publishes them free
+of charge. `data/sources/` holds the last download of each file and the status; it can be deleted at any time and
+is not part of a backup. `data/prices/` is part of it. Restoring a backup keeps the price days, rates, collection totals
+and stated product links recorded since, and still remembers which sites refused the app.

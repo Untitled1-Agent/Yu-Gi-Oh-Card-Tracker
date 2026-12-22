@@ -1,0 +1,105 @@
+import { type QueryClient, queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+
+import { api, take } from "../api/client";
+import type { components } from "../api/schema";
+import { forgetRecent } from "./recent";
+import { refreshAll } from "./refresh";
+
+export type Session = components["schemas"]["SessionState"] & {
+  /** The session ended while the page was open. `username` is still the one it belonged to. */
+  expired?: boolean;
+  /** Somebody has just signed in with the form of this page. */
+  fresh?: boolean;
+};
+
+const NOBODY: Session = { signed_in: false, default_password: false };
+const KEY = ["session"] as const;
+
+/** Loads the page anew. Nothing of the person before stays: no data, no typed text, no change that is still waiting. */
+const startOver = (): void => location.reload();
+const isSomebodyElse = (before: Session | undefined, now: Session): boolean => Boolean(before?.username && before.username !== now.username);
+
+export const sessionQuery = queryOptions({
+  queryKey: KEY,
+  queryFn: async ({ signal, client }): Promise<Session> => {
+    const session = await take(api.GET("/api/v1/session", { signal }));
+    const before = client.getQueryData<Session>(KEY);
+    if (!session.signed_in) return before?.signed_in ? { ...before, signed_in: false, expired: true } : (before ?? session);
+    // Signed in again in another tab.
+    if (before && isSomebodyElse(before, session)) {
+      startOver();
+      return before;
+    }
+    if (before?.expired) void refreshAll(client);
+    return session;
+  },
+});
+
+export function useSession() {
+  return useQuery(sessionQuery);
+}
+
+const CHECK_AGAIN_MS = 10_000;
+let checked = -Infinity;
+
+/**
+ * The server no longer knows this browser. The open page stays as it is, behind the sign-in window. The refusal may
+ * be out of date, because another tab has just signed in anew; so the server is asked once more, and then the window
+ * goes away again. Not more often than every few seconds, or two answers that disagree would go round in circles.
+ */
+export function sessionExpired(client: QueryClient): void {
+  client.setQueryData<Session>(KEY, (session) => (session?.signed_in === false ? session : { ...(session ?? NOBODY), signed_in: false, expired: true }));
+  if (performance.now() - checked < CHECK_AGAIN_MS) return;
+  checked = performance.now();
+  void client.invalidateQueries({ queryKey: KEY });
+}
+
+export function useSignIn() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (credentials: components["schemas"]["SignInRequest"]) =>
+      take(api.POST("/api/v1/session", { body: credentials })),
+    onSuccess: async (session) => {
+      await client.cancelQueries(); // a late "not signed in" from before must not count any more
+      tell("signed-in");
+      const before = client.getQueryData<Session>(KEY);
+      if (isSomebodyElse(before, session)) return startOver(); // until then the window stays in front of the page
+      client.setQueryData<Session>(KEY, { ...session, fresh: true });
+      if (before?.expired) void refreshAll(client);
+    },
+  });
+}
+
+/** The answer of the server after the account was changed. */
+export const setSession = (client: QueryClient, session: Session): void => void client.setQueryData<Session>(KEY, session);
+
+/** Between the tabs of this browser: a sign-out on purpose counts for all of them, and so does signing in. */
+const tabs = new BroadcastChannel("openyugi-session");
+// oxlint-disable-next-line unicorn/require-post-message-target-origin -- a channel only reaches its own origin
+const tell = (news: "signed-in" | "signed-out"): void => tabs.postMessage(news);
+
+export function listenToOtherTabs(client: QueryClient): void {
+  tabs.addEventListener("message", ({ data }) => {
+    if (data === "signed-out") leave(client);
+    else void client.invalidateQueries({ queryKey: KEY });
+  });
+}
+
+function leave(client: QueryClient): void {
+  forgetRecent();
+  const session = client.getQueryData<Session>(KEY);
+  if (!session?.signed_in && !session?.expired) return; // the sign-in page is open already
+  client.setQueryData<Session>(KEY, NOBODY);
+  startOver();
+}
+
+export function useSignOut() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => take(api.DELETE("/api/v1/session")),
+    onSuccess: () => {
+      tell("signed-out");
+      leave(client);
+    },
+  });
+}

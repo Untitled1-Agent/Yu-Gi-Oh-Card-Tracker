@@ -1,117 +1,122 @@
+"""Start OpenYuGi: ``python main.py [--host H] [--port P] [--no-browser]``."""
+
 import sys
-import os
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--read-pdf"]:
+    # The packaged app starts itself to read a PDF (src/services/import_drafts/pdf.py). Before every other import.
+    from src.services.import_drafts import pdf_child
+
+    pdf_child.run(sys.argv[2:])
+    sys.exit()
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--read-price-archive"]:
+    from src.services import price_archive_child
+
+    price_archive_child.run()
+    sys.exit()
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--restore-waiting"]:
+    # Started by the process below, which has not read any data yet.
+    from src.core import waiting_restore
+
+    waiting_restore.main(sys.argv[2:])
+    sys.exit()
+
+import argparse
 import multiprocessing
-from nicegui import ui, app
-from fastapi import Request
-from fastapi.responses import JSONResponse
+import os
+import socket
+import threading
+import time
+import webbrowser
 
 # Ensure src is in the python path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from src.core.logging_setup import setup_logging
-setup_logging()
+from src.core import waiting_restore  # noqa: E402
 
-from src.ui.layout import create_layout
-from src.ui.dashboard import dashboard_page
-from src.ui.collection import collection_page
-from src.ui.deck_builder import deck_builder_page
-from src.ui.import_tools import import_tools_page
-from src.ui.browse_sets import browse_sets_page
-from src.ui.bulk_add import bulk_add_page
-from src.ui.scan import scan_page
-from src.ui.db_editor import db_editor_page
-from src.ui.storage import storage_page
-from src.ui.auth import complete_login_callback, login_page
-from src.ui.settings import settings_page
-from src.ui.theme import install_global_styles
-from src.api.routes import router as api_router
-from src.services.auth_middleware import AuthenticationMiddleware
-from src.services.auth_service import get_storage_secret
-
-app.include_router(api_router)
-app.add_middleware(AuthenticationMiddleware)
-install_global_styles()
-
-@ui.page('/login')
-def login(request: Request):
-    login_page(request.query_params.get('next'))
+DEFAULT_HOST = "0.0.0.0"
+DEFAULT_PORT = 8080
 
 
-@ui.page('/login/callback')
-async def login_callback(request: Request):
-    destination = await complete_login_callback(
-        request.query_params.get('token'), request.query_params.get('next')
-    )
-    ui.navigate.to(destination or '/login')
+def parse_options(arguments: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="OpenYuGi server")
+    parser.add_argument("--host", default=os.environ.get("OPENYUGI_HOST") or DEFAULT_HOST,
+                        help="address to listen on (OPENYUGI_HOST; default: %(default)s, the whole network)")
+    parser.add_argument("--port", type=int, default=os.environ.get("OPENYUGI_PORT") or DEFAULT_PORT,
+                        help="port (OPENYUGI_PORT; default: %(default)s)")
+    parser.add_argument("--no-browser", action="store_true", help="do not open a browser window at the start")
+    return parser.parse_args(arguments)
 
-@ui.page('/')
-def home():
-    create_layout(dashboard_page)
 
-@ui.page('/collection')
-def collection():
-    create_layout(collection_page)
+if __name__ == "__main__":  # before anything of the app reads the data
+    multiprocessing.freeze_support()
+    _options = parse_options()
+    waiting_restore.before_start(__file__, address=(_options.host, _options.port))
+elif __name__ != "__mp_main__":  # that is a helper process of a running app
+    waiting_restore.before_start(__file__)
 
-@ui.page('/storage')
-def storage():
-    create_layout(storage_page)
+from src.core.logging_setup import setup_logging  # noqa: E402
+from src.web.app import create_app  # noqa: E402
+from src.web.data_guard import data_guard  # noqa: E402
+from src.web.server import GracefulServer, server_config  # noqa: E402
 
-@ui.page('/sets')
-def sets():
-    create_layout(browse_sets_page)
+app = create_app()
 
-@ui.page('/decks')
-def decks():
-    create_layout(deck_builder_page)
 
-@ui.page('/bulk_add')
-def bulk_add():
-    create_layout(bulk_add_page)
+class Server(GracefulServer):
+    """Opens the browser once the server really accepts connections."""
 
-@ui.page('/import')
-def import_tools():
-    create_layout(import_tools_page)
+    open_url: str | None = None
 
-@ui.page('/scan')
-def scan():
-    create_layout(scan_page)
+    async def startup(self, sockets=None) -> None:
+        await super().startup(sockets=sockets)
+        if self.started and self.open_url:
+            threading.Thread(target=webbrowser.open, args=(self.open_url,), daemon=True).start()
 
-@ui.page('/db_editor')
-def db_editor():
-    create_layout(db_editor_page)
 
-@ui.page('/settings')
-def settings():
-    create_layout(settings_page)
+def on_a_desktop() -> bool:
+    """Whether there is a screen to open a browser on (not over SSH, not on a headless server)."""
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("CI"):
+        return False
+    if sys.platform.startswith("linux"):
+        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    return True
 
-# Serve images
-os.makedirs('data/images', exist_ok=True)
-os.makedirs('data/img', exist_ok=True)
-os.makedirs('data/collections/storage', exist_ok=True)
-os.makedirs('data/flags', exist_ok=True)
-app.add_static_files('/images', 'data/images')
-app.add_static_files('/data/img', 'data/img') # Serve data/img for Art Match if used
-app.add_static_files('/sets', 'data/sets')
-app.add_static_files('/storage', 'data/collections/storage')
-app.add_static_files('/flags', 'data/flags')
-if os.environ.get('OPENYUGI_ENABLE_DEBUG_STATIC', '').lower() in {'1', 'true', 'yes'}:
-    app.add_static_files('/debug', 'debug')
 
-# Handle Chrome DevTools probe to prevent 404 warnings
-@app.get('/.well-known/appspecific/com.chrome.devtools.json')
-def chrome_devtools_probe():
-    return JSONResponse(content={})
+def wait_for_address(host: str, port: int, seconds: float = 10.0) -> None:
+    """The one that ran before this may have to let go of the port first. Whoever has it after ``seconds`` keeps it."""
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as probe:
+            if os.name != "nt":
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind((host, port))
+                return
+            except OSError:
+                time.sleep(0.2)
+
+
+def main(arguments: list[str] | None = None) -> None:
+    options = parse_options(arguments)
+    setup_logging()
+    server = Server(server_config(app, host=options.host, port=options.port, log_config=None))
+    data_guard.can_restart(server.stop_to_start_again)
+    again = waiting_restore.was_started_again()
+    if again:
+        wait_for_address(options.host, options.port)
+    if not again and not options.no_browser and on_a_desktop():
+        shown = "localhost" if options.host in {"0.0.0.0", "::"} else options.host
+        server.open_url = f"http://{shown}:{options.port}"
+    print(f"OpenYuGi listens on http://{options.host}:{options.port}", flush=True)
+    try:
+        server.run()
+    except KeyboardInterrupt:  # Ctrl+C, after a clean stop
+        return
+    if server.start_again:
+        waiting_restore.start_again()
+
 
 if __name__ == "__main__":
-    multiprocessing.freeze_support()
-    # Disable reload to prevent restart loops when writing to data/ directory (images, db)
-    ui.run(
-        title='OpenYuGi',
-        favicon='🃏',
-        reload=False,
-        storage_secret=get_storage_secret(),
-        session_middleware_kwargs={
-            'same_site': 'lax',
-            'https_only': os.environ.get('OPENYUGI_SECURE_COOKIES', '').lower() in {'1', 'true', 'yes'},
-        },
-    )
+    main()
