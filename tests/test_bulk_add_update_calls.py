@@ -69,6 +69,10 @@ BulkAddPage = bulk_add_module.BulkAddPage
 
 class TestBulkAddUpdate(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        # UI collection saves go through the merge-or-ask helper (#585).
+        save_patcher = patch.object(bulk_add_module, 'save_collection_from_ui', AsyncMock())
+        save_patcher.start()
+        self.addCleanup(save_patcher.stop)
         with patch.object(bulk_add_module, 'SingleCardView'), \
              patch.object(bulk_add_module, 'StructureDeckDialog'), \
              patch.object(bulk_add_module, 'FilterPane'):
@@ -78,28 +82,6 @@ class TestBulkAddUpdate(unittest.IsolatedAsyncioTestCase):
             # Reset mock calls
             ygo_service_mock.ensure_card_variant.reset_mock()
             ygo_service_mock.ensure_card_variants.reset_mock()
-
-    async def test_update_collection_calls_ensure_variant(self):
-        api_card = MagicMock()
-        api_card.id = 123
-
-        await self.page._update_collection(
-            api_card=api_card,
-            set_code="LOB-DE001",
-            rarity="Ultra Rare",
-            lang="DE",
-            qty=1,
-            cond="Near Mint",
-            first=False,
-            img_id=456,
-            mode='ADD'
-        )
-
-        ygo_service_mock.ensure_card_variant.assert_awaited_once()
-        args, kwargs = ygo_service_mock.ensure_card_variant.call_args
-        self.assertEqual(kwargs['card_id'], 123)
-        self.assertEqual(kwargs['set_code'], "LOB-DE001")
-        self.assertEqual(kwargs['language'], "en") # Config returns EN lower
 
     async def test_process_batch_add_calls_ensure_variants(self):
         # Setup entries

@@ -1,41 +1,240 @@
-from urllib.parse import quote
+"""Who is calling: resolves the session cookie or API key of every request."""
 
-from nicegui import app
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
-from starlette.requests import Request
-from starlette.responses import JSONResponse, RedirectResponse, Response
+import asyncio
+import re
+from collections import OrderedDict
 
-from src.services.auth_service import AUTH_REVISION_KEY, AUTH_SESSION_KEY, auth_service
+from starlette.datastructures import MutableHeaders
+from starlette.requests import HTTPConnection, Request
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from src.api.auth import PRINCIPAL_STATE_ATTR, READ_METHODS, Principal
+from src.api.errors import error_body
+from src.core.actor_context import Actor, reset_current_actor, set_current_actor
+from src.core.audit import audit
+from src.services.api_key_service import ApiKeyRecord, api_key_auth_limiter, api_key_service, scope_allows
+from src.services.auth_service import auth_service
+from src.web import security, sessions
+from src.web.session_cookie import cookie_header, session_token, sets_session_cookie
 
 
-PUBLIC_PATHS = {'/login', '/login/callback', '/_nicegui_ws'}
-PUBLIC_PREFIXES = ('/_nicegui/', '/.well-known/')
+# Everything that holds data. All other addresses are the web app's own files, which are public.
+PROTECTED_PREFIXES = ('/api', '/media')
+# Signing in, asking whether one is signed in, and signing out work without a session.
+SESSION_PATH = '/api/v1/session'
+# Without a session nobody can send more than a sign-in needs.
+MAX_PUBLIC_BODY_BYTES = 16 * 1024
+PUBLIC_BODY_SECONDS = 15.0
+SOURCE_HEADER = 'x-openyugi-source'
+# A key's mutating request runs in one history batch; its correlation id is returned in this
+# header (a client such as the MCP server may propose one) so the caller can find its entries.
+CORRELATION_HEADER = 'x-openyugi-correlation-id'
+_CORRELATION_ID = re.compile(r'^[A-Za-z0-9_-]{8,64}$')
+# Which key used a correlation id (newest 10000 ids): a key may reuse its own id (a retry)
+# but never join another key's history batch.
+_CORRELATION_OWNERS: 'OrderedDict[str, str]' = OrderedDict()
+_CORRELATION_OWNERS_MAX = 10000
+
+
+def claim_correlation_id(proposed: str, key_id: str) -> str | None:
+    """Return ``proposed`` if it is well formed and unused or already this key's; else ``None``."""
+    if not _CORRELATION_ID.match(proposed):
+        return None
+    owner = _CORRELATION_OWNERS.get(proposed)
+    if owner is not None and owner != key_id:
+        return None
+    _remember_correlation(proposed, key_id)
+    return proposed
+
+
+def _remember_correlation(correlation_id: str, key_id: str) -> None:
+    _CORRELATION_OWNERS[correlation_id] = key_id
+    _CORRELATION_OWNERS.move_to_end(correlation_id)
+    while len(_CORRELATION_OWNERS) > _CORRELATION_OWNERS_MAX:
+        _CORRELATION_OWNERS.popitem(last=False)
 
 
 def is_public_path(path: str) -> bool:
-    """Allow login, framework assets, and well-known URIs before authentication."""
-    return path in PUBLIC_PATHS or any(path.startswith(prefix) for prefix in PUBLIC_PREFIXES)
+    """Whether ``path`` can be opened without signing in: the web app's files, which hold no data."""
+    return not any(path == prefix or path.startswith(f'{prefix}/') for prefix in PROTECTED_PREFIXES)
 
 
-class AuthenticationMiddleware(BaseHTTPMiddleware):
-    """Protect UI pages, API endpoints, debug files, and application static data."""
+def bearer_token(connection: HTTPConnection) -> str | None:
+    """Return the bearer token from the Authorization header, if one is present."""
+    header = connection.headers.get('authorization', '')
+    scheme, _, token = header.partition(' ')
+    if scheme.lower() != 'bearer':
+        return None
+    return token.strip()
 
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        if is_public_path(request.url.path):
-            return await call_next(request)
 
-        session = app.storage.user
-        authenticated = bool(
-            session.get(AUTH_SESSION_KEY)
-            and session.get(AUTH_REVISION_KEY) == auth_service.revision()
-        )
-        if authenticated:
-            return await call_next(request)
+def client_identifier(connection: HTTPConnection) -> str:
+    return connection.client.host if connection.client else 'unknown'
 
-        if request.url.path.startswith('/api/'):
-            return JSONResponse({'detail': 'Not authenticated'}, status_code=401)
 
-        next_path = request.url.path
-        if request.url.query:
-            next_path += f'?{request.url.query}'
-        return RedirectResponse(f'/login?next={quote(next_path, safe="")}', status_code=303)
+def json_error(status_code: int, detail: str, headers: dict[str, str] | None = None,
+               code: str | None = None) -> JSONResponse:
+    return JSONResponse(error_body(status_code, detail, code), status_code=status_code, headers=headers)
+
+
+async def verify_api_key(connection: HTTPConnection, token: str) -> ApiKeyRecord | JSONResponse:
+    """The key's record, or the error to answer with."""
+    client = client_identifier(connection)
+    # A valid key always authenticates, even from a throttled address, so
+    # nobody can lock a key holder out; only failed attempts are throttled.
+    record = await asyncio.to_thread(api_key_service.verify, token)
+    if record is not None:
+        return record
+    if not await asyncio.to_thread(lambda: api_key_service.store_available):
+        # Server-side problem, not a guess: don't count it against the client.
+        return json_error(503, 'API key store unavailable')
+    retry_after = api_key_auth_limiter.retry_after(client)
+    if retry_after:
+        return json_error(429, 'Too many failed authentication attempts', {'Retry-After': str(retry_after)})
+    api_key_auth_limiter.record_failure(client)
+    return json_error(401, 'Invalid API key', {'WWW-Authenticate': 'Bearer error="invalid_token"'},
+                      code='invalid_api_key')
+
+
+def key_principal(record: ApiKeyRecord) -> Principal:
+    return Principal(kind='api_key', name=record.name, scope=record.scope, key_id=record.id)
+
+
+async def session_principal(connection: HTTPConnection) -> tuple[Principal | None, bool]:
+    """The signed-in user of the request's cookie, and whether to send the cookie again."""
+    token = session_token(connection)
+    verified = await asyncio.to_thread(sessions.session_store.verify, token) if token else None
+    if verified is None:
+        return None, False
+    session, renew = verified
+    username = auth_service.config_manager.get_auth_username()
+    return Principal(kind='user', name=username, scope='admin', session_id=session.id), renew
+
+
+def still_signed_in(principal: Principal) -> bool:
+    """For a channel that stays open: whether the session or key it began with still counts. Extends neither."""
+    if principal.session_id is not None:
+        return sessions.session_store.is_live(principal.session_id)
+    record = api_key_service.get_key(principal.key_id) if principal.key_id else None
+    return record is not None and record.status == 'active' and record.scope == principal.scope
+
+
+class AuthenticationMiddleware:
+    """Let only signed-in browsers and API keys reach the API, pictures and live channels.
+
+    Written as plain ASGI so that it also covers WebSockets. It stores the
+    resolved :class:`Principal` on ``request.state`` for the scope checks and
+    sets the request-scoped :class:`Actor` for services such as the history log.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope['type'] in {'http', 'websocket'} and not security.host_allowed(HTTPConnection(scope).headers):
+            await security.refuse_host(scope, receive, send)
+        elif scope['type'] == 'websocket':
+            await self._websocket(scope, receive, send)
+        elif scope['type'] != 'http' or is_public_path(scope['path']):
+            await self.app(scope, receive, send)
+        else:
+            request = Request(scope)
+            token = bearer_token(request)
+            if token is None:
+                await self._session_request(request, scope, receive, send)
+            else:
+                await self._api_key_request(request, token, scope, receive, send)
+
+    async def _session_request(self, request: Request, scope: Scope, receive: Receive, send: Send) -> None:
+        principal, renew = await session_principal(request)
+        public = scope['path'] == SESSION_PATH
+        if principal is None and not public:
+            response = json_error(401, 'Not authenticated', {'WWW-Authenticate': 'Bearer'})
+            await response(scope, receive, send)
+            return
+        if request.method.upper() not in READ_METHODS and not security.is_same_site_change(request.headers):
+            security.log_refused_origin(request.headers)
+            response = json_error(403, security.CROSS_SITE_MESSAGE, code='cross_site')
+            await response(scope, receive, send)
+            return
+        if public:
+            try:
+                small = await security.receive_small_body(request.headers, receive, MAX_PUBLIC_BODY_BYTES,
+                                                          PUBLIC_BODY_SECONDS)
+            except TimeoutError:
+                await json_error(408, 'The request took too long', {'Connection': 'close'})(scope, receive, send)
+                return
+            if small is None:
+                await json_error(413, 'The request is too large')(scope, receive, send)
+                return
+            receive = small
+        if principal is None:
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_cookie(message: Message) -> None:
+            if message['type'] == 'http.response.start' and not sets_session_cookie(message, request):
+                cookie = cookie_header(request, session_token(request) or '')
+                MutableHeaders(scope=message).append('Set-Cookie', cookie)
+            await send(message)
+
+        source = 'ui' if security.is_web_client(request.headers) else 'api'
+        actor = Actor(kind='user', name=principal.name, source=source)
+        await self._call_as(principal, actor, scope, receive, send_with_cookie if renew else send)
+
+    async def _api_key_request(self, request: Request, token: str, scope: Scope, receive: Receive,
+                               send: Send) -> None:
+        record = await verify_api_key(request, token)
+        if isinstance(record, JSONResponse):
+            await record(scope, receive, send)
+            return
+        reading = request.method.upper() in READ_METHODS
+        # Fail closed: whatever the route declares, a key below ``write`` never
+        # reaches a mutating handler (protects routers that forget their scope).
+        if not reading and not scope_allows(record.scope, 'write'):
+            await json_error(403, "Insufficient scope: requires 'write'")(scope, receive, send)
+            return
+
+        source = 'mcp' if request.headers.get(SOURCE_HEADER, '').strip().lower() == 'mcp' else 'api'
+        actor = Actor(kind='api_key', name=record.name, key_id=record.id, source=source)
+        if reading:
+            await self._call_as(key_principal(record), actor, scope, receive, send)
+            return
+        proposed = claim_correlation_id(request.headers.get(CORRELATION_HEADER, '').strip(), record.id)
+        with audit.batch(correlation_id=proposed) as correlation_id:
+            _remember_correlation(correlation_id, record.id)
+
+            async def send_with_correlation(message: Message) -> None:
+                if message['type'] == 'http.response.start':
+                    MutableHeaders(scope=message)['X-OpenYuGi-Correlation-Id'] = correlation_id
+                await send(message)
+
+            await self._call_as(key_principal(record), actor, scope, receive, send_with_correlation)
+
+    async def _websocket(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Accept a live channel only with a key, or with a session from the OpenYuGi page."""
+        connection = HTTPConnection(scope)
+        token = bearer_token(connection)
+        own_page = security.origin_allowed(connection.headers)
+        principal = None
+        if token is not None and (own_page or 'origin' not in connection.headers):
+            record = await verify_api_key(connection, token)
+            principal = None if isinstance(record, JSONResponse) else key_principal(record)
+        elif token is None and own_page:
+            principal, _ = await session_principal(connection)
+        if principal is None:
+            await receive()  # websocket.connect
+            await send({'type': 'websocket.close', 'code': 1008, 'reason': 'Not authenticated'})
+            return
+        actor = Actor(kind=principal.kind, name=principal.name, key_id=principal.key_id,
+                      source='ui' if principal.kind == 'user' else 'api')
+        await self._call_as(principal, actor, scope, receive, send)
+
+    async def _call_as(self, principal: Principal, actor: Actor, scope: Scope, receive: Receive, send: Send) -> None:
+        scope.setdefault('state', {})[PRINCIPAL_STATE_ATTR] = principal
+        token = set_current_actor(actor)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            reset_current_actor(token)

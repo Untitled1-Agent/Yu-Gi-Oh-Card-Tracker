@@ -9,7 +9,9 @@ Yes. OpenYuGi is a **local-first** application. All your data is stored in JSON 
 Yes, provided you can install Python 3.10+ and the required dependencies (OpenCV, etc.). Performance of the AI scanner might be limited on older models.
 
 ### How do I backup my collection?
-Simply copy the `data/` folder to a safe location (e.g., an external drive or cloud storage folder).
+Download a backup under **System → Settings**, or stop OpenYuGi and copy the `data/` folder to a safe location (e.g.,
+an external drive or cloud storage folder). Before an update changes your data, OpenYuGi makes a backup by itself in
+`data/backups/`; it is on the same disk, so it does not replace a copy elsewhere.
 
 ---
 
@@ -50,9 +52,13 @@ This often happens on **Windows** if:
 
 **Solution**: Close any external programs using the file and try again. The app has a built-in retry mechanism, but persistent locks will cause saves to fail.
 
+#### The page does not open after an update
+The first start of a new version makes a backup before it changes anything. With a few GB of data that takes some
+minutes, and the page only opens when it is finished. The console shows it, with the size. Please do not stop the app.
+
 #### App crashes on startup
 Check the console output. Common causes:
-- **Port 8080 in use**: Another app is using the default port.
+- **Port 8080 in use**: Another app is using the default port. Start with `python main.py --port 8081`.
 - **Corrupt Config**: Delete `data/config.json` to reset settings.
 
 ### Advanced Debugging
