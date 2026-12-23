@@ -8,6 +8,20 @@ class TestYugipediaService(unittest.TestCase):
     def setUp(self):
         self.service = YugipediaService()
 
+    def test_pictures_are_asked_for_as_originals_only(self):
+        asked = []
+
+        def fetch(_url, params):
+            asked.append(params)
+            page = {"original": {"source": "https://img.yugipedia.com/a.png"}}
+            return MagicMock(status_code=200, json=lambda: {"query": {"pages": {"1": page}}})
+
+        with patch("src.services.yugipedia_service.fetch", fetch):
+            self.assertEqual(asyncio.run(self.service.get_set_image_url("A Set")), "https://img.yugipedia.com/a.png")
+            self.assertEqual(asyncio.run(self.service.get_card_images("A Card")), ("https://img.yugipedia.com/a.png",) * 2)
+        self.assertEqual([params["piprop"] for params in asked], ["original"] * 2)
+        self.assertFalse([name for params in asked for name in params if "size" in name])
+
     def test_parse_wikitext_simple(self):
         text = """{{Set page header}}
 {{Set list|region=EN|rarities=C|print=Reprint|
@@ -143,7 +157,7 @@ CODE-EN002; Test Set 2; Common, Rare
         # The service calls them concurrently, but we can inspect the params to return correct data
         # However, asyncio.gather runs them.
 
-        def side_effect(url, params=None, headers=None):
+        def side_effect(url, params=None, **_):
             if params['cmtitle'] == "Category:TCG_Structure_Decks":
                 return create_mock_response(cat1_members)
             elif params['cmtitle'] == "Category:TCG_Starter_Decks":
