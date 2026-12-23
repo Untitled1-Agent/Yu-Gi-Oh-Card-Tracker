@@ -1,29 +1,23 @@
-# Bulk Add
+# Add or remove
 
-The Bulk Add tool is designed for rapid data entry, ideal for cataloging large collections or binders.
+**Add → Add or remove** is for boosters, bought lots and everything you do not want to scan, and for cards that leave
+your collection.
 
-![Bulk Add Interface](images/bulk_add_main.png)
+![Add or remove](images/add.jpg)
 
-## 1. Interface Layout
-The screen is split into two halves:
-- **Left (Library)**: The full card database.
-- **Right (Collection)**: The contents of your selected collection.
+1. Look at the line under the title. It says what new copies get: collection, language, condition, edition and storage.
+   **Change** sets it.
+2. Search a card, or use the filters. **Owned** shows only what you have.
+3. Tap a card to add one copy. Tap again for one more.
+4. Press the minus beside the number to take one out. With a mouse you can also right-click the card. With a filter for storage, language, condition or edition it only takes copies that fit the filter.
+5. **Changed now** on the right shows what you added and what you removed. You can change every line, and put back what
+   you took out.
 
-## 2. Workflow
-1. **Select Collection**: Choose the target collection on the right.
-2. **Set Defaults**: In the header, configure the default properties for new cards:
-   - **Language**: e.g., English (EN).
-   - **Condition**: e.g., Near Mint.
-   - **1st Edition**: Check if cards are 1st Ed.
-3. **Find Cards**: Search for a card in the Left Pane.
-4. **Add**:
-   - **Right-Click**: Right-click a card in the Library to add 1 copy with default settings.
-   - **Drag & Drop**: Drag a card from Left to Right to add it.
-   - **"Add All"**: Adds all currently filtered cards from the Library to the Collection.
+Which copy goes? One that is like your new copies in the line under the title. If you have only one kind, that one. In
+every other case the app asks, and more presses on this card take the same kind.
 
-## 3. Editing in Bulk
-- **Update**: Select cards in the Right Pane (using filters), check the properties you want to change (Lang, Cond, 1st) in the header, and click **Update**. This applies the new default settings to all visible collection entries.
-- **Remove**: Right-click a card in the Right Pane to remove it, or drag it back to the Left Pane.
+More:
 
-## 4. Structure Decks
-Click **Add Structure Deck** to bulk-import a pre-defined list of cards (e.g., "Structure Deck: Yugi"). This is a quick way to add sealed product contents.
+- **Add all** adds every printing the filters show. You see the number first.
+- **Structure deck** adds all cards of a structure deck. Promo and bonus cards are not in the list.
+- **Change or remove many** opens your collection, where you can select cards and change them together.
