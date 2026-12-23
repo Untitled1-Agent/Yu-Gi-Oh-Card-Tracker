@@ -1,9 +1,11 @@
-import requests
+import requests  # noqa: F401  (tests patch requests.get here; requests go through sources.fetch)
 import re
 import logging
 from typing import List, Dict, Optional, Any, Tuple
 from dataclasses import dataclass
-from nicegui import run
+from src.core import rarities
+from src.services.async_utils import io_bound
+from src.services.sources import fetch
 import asyncio
 from datetime import datetime
 
@@ -25,30 +27,6 @@ class DeckCard:
 
 class YugipediaService:
     API_URL = "https://yugipedia.com/api.php"
-    HEADERS = {"User-Agent": "YgoCollectionManager/1.0"}
-
-    # Rarity Mapping (Yugipedia Abbr -> Full Name)
-    RARITY_MAP = {
-        "C": "Common",
-        "R": "Rare",
-        "SR": "Super Rare",
-        "UR": "Ultra Rare",
-        "ScR": "Secret Rare",
-        "SE": "Secret Rare",
-        "UScR": "Ultimate Rare", # Confirm mappings as needed
-        "UtR": "Ultimate Rare",
-        "GR": "Gold Rare",
-        "GScR": "Gold Secret Rare",
-        "PScR": "Prismatic Secret Rare",
-        "QCScR": "Quarter Century Secret Rare",
-        "QCC": "Quarter Century Secret Rare",
-        # Add full names to map to themselves to be safe
-        "Common": "Common",
-        "Rare": "Rare",
-        "Super Rare": "Super Rare",
-        "Ultra Rare": "Ultra Rare",
-        "Secret Rare": "Secret Rare",
-    }
 
     async def get_all_decks(self) -> List[StructureDeck]:
         """Fetches list of TCG Structure Decks and Starter Decks."""
@@ -61,10 +39,7 @@ class YugipediaService:
                 "format": "json"
             }
             try:
-                if hasattr(run, 'io_bound'):
-                    response = await run.io_bound(requests.get, self.API_URL, params=params, headers=self.HEADERS)
-                else:
-                    response = await asyncio.to_thread(requests.get, self.API_URL, params=params, headers=self.HEADERS)
+                response = await io_bound(fetch, self.API_URL, params)
 
                 if response.status_code == 200:
                     data = response.json()
@@ -115,14 +90,11 @@ class YugipediaService:
             "titles": set_name,
             "prop": "pageimages",
             "format": "json",
-            "pithumbsize": 500 # Request a reasonable size (500px width/height constraint)
+            "piprop": "original",  # Yugipedia makes no scaled pictures for programs
         }
 
         try:
-            if hasattr(run, 'io_bound'):
-                response = await run.io_bound(requests.get, self.API_URL, params=params, headers=self.HEADERS)
-            else:
-                response = await asyncio.to_thread(requests.get, self.API_URL, params=params, headers=self.HEADERS)
+            response = await io_bound(fetch, self.API_URL, params)
 
             if response.status_code == 200:
                 data = response.json()
@@ -131,8 +103,8 @@ class YugipediaService:
                 for pid, page in pages.items():
                     if pid == "-1": continue # Not found
 
-                    if "thumbnail" in page:
-                        return page["thumbnail"]["source"]
+                    if "original" in page:
+                        return page["original"]["source"]
 
             return None
 
@@ -168,10 +140,7 @@ class YugipediaService:
         }
 
         try:
-            if hasattr(run, 'io_bound'):
-                response = await run.io_bound(requests.get, self.API_URL, params=params, headers=self.HEADERS)
-            else:
-                response = await asyncio.to_thread(requests.get, self.API_URL, params=params, headers=self.HEADERS)
+            response = await io_bound(fetch, self.API_URL, params)
 
             if response.status_code != 200:
                 return {'main': [], 'bonus': []}
@@ -212,10 +181,7 @@ class YugipediaService:
         }
 
         try:
-            if hasattr(run, 'io_bound'):
-                res = await run.io_bound(requests.get, self.API_URL, params=params, headers=self.HEADERS)
-            else:
-                res = await asyncio.to_thread(requests.get, self.API_URL, params=params, headers=self.HEADERS)
+            res = await io_bound(fetch, self.API_URL, params)
 
             results = res.json().get("query", {}).get("search", [])
 
@@ -240,10 +206,7 @@ class YugipediaService:
                     "rvprop": "content",
                     "format": "json"
                 }
-                if hasattr(run, 'io_bound'):
-                    res = await run.io_bound(requests.get, self.API_URL, params=p_params, headers=self.HEADERS)
-                else:
-                    res = await asyncio.to_thread(requests.get, self.API_URL, params=p_params, headers=self.HEADERS)
+                res = await io_bound(fetch, self.API_URL, p_params)
 
                 pages = res.json().get("query", {}).get("pages", {})
                 for pid, page in pages.items():
@@ -502,15 +465,8 @@ class YugipediaService:
         return cards
 
     def _map_rarity(self, rarity_abbr: str) -> str:
-        # Clean up input
-        r = rarity_abbr.strip()
-        # Handle "Ultra Rare" full string or "UR"
-        # Check map
-        if r in self.RARITY_MAP:
-            return self.RARITY_MAP[r]
-
-        # Fallback: Return as is, or try simple lookup
-        return r
+        known = rarities.find(rarity_abbr)
+        return known.name if known else rarity_abbr.strip()
 
     def _parse_date(self, date_str: str) -> Optional[str]:
         """
@@ -646,23 +602,19 @@ class YugipediaService:
 
     async def get_card_images(self, page_title: str) -> Tuple[Optional[str], Optional[str]]:
         """
-        Fetches the high and low resolution image URLs for a card page.
-        Returns (high_res_url, low_res_url).
+        The addresses of the picture of a card page, for the large and the normal size. Both are the original:
+        Yugipedia makes no scaled pictures for programs, so they are scaled here.
         """
         params = {
             "action": "query",
             "titles": page_title,
             "prop": "pageimages",
             "format": "json",
-            "piprop": "original|thumbnail",
-            "pithumbsize": 300 # Matches typical Yugipedia thumb size
+            "piprop": "original",
         }
 
         try:
-            if hasattr(run, 'io_bound'):
-                response = await run.io_bound(requests.get, self.API_URL, params=params, headers=self.HEADERS)
-            else:
-                response = await asyncio.to_thread(requests.get, self.API_URL, params=params, headers=self.HEADERS)
+            response = await io_bound(fetch, self.API_URL, params)
 
             if response.status_code == 200:
                 data = response.json()
@@ -671,25 +623,8 @@ class YugipediaService:
                 for pid, page in pages.items():
                     if pid == "-1": continue
 
-                    high_res = None
-                    low_res = None
-
-                    # Original
-                    if "original" in page:
-                         high_res = page["original"].get("source")
-                    elif "thumbnail" in page:
-                         # Fallback if original property not directly present but nested?
-                         # Yugipedia API output showed original inside thumbnail sometimes or separate?
-                         # My test showed 'original' as separate property when piprop=original is set.
-                         # But let's check thumbnail['original'] too as backup
-                         if "original" in page["thumbnail"]:
-                              high_res = page["thumbnail"]["original"]
-
-                    # Thumbnail
-                    if "thumbnail" in page:
-                        low_res = page["thumbnail"].get("source")
-
-                    return high_res, low_res
+                    original = (page.get("original") or {}).get("source")
+                    return original, original
 
             return None, None
         except Exception as e:
@@ -763,10 +698,7 @@ class YugipediaService:
         }
 
         try:
-            if hasattr(run, 'io_bound'):
-                response = await run.io_bound(requests.get, self.API_URL, params=params, headers=self.HEADERS)
-            else:
-                response = await asyncio.to_thread(requests.get, self.API_URL, params=params, headers=self.HEADERS)
+            response = await io_bound(fetch, self.API_URL, params)
 
             if response.status_code == 200:
                 data = response.json()
