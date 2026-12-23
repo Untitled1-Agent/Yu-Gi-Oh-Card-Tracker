@@ -25,3 +25,13 @@ build/
 /dashboard_mobile_error.png
 /failed_test.png
 /verification/*.png
+
+# Scanner model weights and pictures kept by earlier versions
+*.pt
+debug/scans/
+debug/scan_bench/
+
+# Restoring a backup, beside data/
+.data-restore-*/
+.data-series-*/
+data.pre-restore-*/
