@@ -1,163 +1,112 @@
-# AI Card Scanner Documentation
+# Card scanning
 
-## 1. Introduction
+Put cards under a camera one after the other. OpenYuGi recognises each one on your own computer; no picture is sent anywhere. How it decides is described in [Scanner core](ScannerCore.md).
 
-The OpenYuGi AI Scanner is a local-first computer vision system designed to identify Yu-Gi-Oh! cards via a webcam. Unlike cloud-based scanners, it runs entirely on your hardware, ensuring privacy and zero latency penalties from network uploads.
+<img src="images/scan-phone.jpg" alt="The scan page on a phone" width="260">
 
-It utilizes a multi-stage pipeline involving:
-1.  **Object Detection**: Finding the card in the video frame (Contour or YOLO).
-2.  **Optical Character Recognition (OCR)**: Reading text (Set Code, Name, Stats) using EasyOCR or DocTR.
-3.  **Visual Analysis**: Identifying Rarity (foil vs common) and 1st Edition status.
-4.  **Feature Matching**: Verifying artwork against a local database using YOLO classification or ORB features.
-5.  **Heuristic Matching**: A weighted scoring algorithm to determine the best match from the database.
+1. Open **Scan** and look at the line **New in**. It says which collection the cards go to and what they get. **Change** sets it.
+2. Press **Start scanning**. The camera never starts by itself.
+3. Put a card down and keep it still. The picture is taken by itself, unless you switch **Hands-free** off.
+4. Answer the open questions, either right there with a press on the card in the list, or in **Review**, then save the cards to your collection.
 
----
+## Where the cards go
 
-## 2. Hardware & Setup
+* **A collection for scans.** Without a choice under **Change**, cards go to the collection that is open. If you choose one
+  there, scans go to it whatever you look at meanwhile, on every device. If it is deleted, you are asked; no other one is
+  taken by itself.
+* **An opened product.** If you are opening a display or a pack, the page asks whether you scan into it. Its cards are then
+  saved at once, each in its pack. **Pack ends here** starts the next one, **No product** is for other cards in between. The
+  choice ends when the product is finished or after 12 hours without a card. See [Money and sealed products](Ledger.md#on-the-pages).
 
-### Requirements
-*   **Webcam**: 1080p resolution recommended. The scanner relies on reading small text (Set IDs), so 720p or lower may struggle.
-*   **Lighting**: Bright, even, diffused lighting is critical.
-    *   *Avoid*: Direct overhead lights that create glare (white spots) on glossy cards/sleeves. Glare blinds the OCR.
-    *   *Best*: Angled desk lamp or natural daylight.
-*   **Compute**:
-    *   **CPU**: Works on modern CPUs (Intel i5/Ryzen 5 or newer).
-    *   **GPU**: Highly recommended for real-time performance. Supports NVIDIA (CUDA) and Apple Silicon (MPS) if PyTorch is configured correctly.
+## What you need
 
-### Initial Configuration
-1.  Navigate to the **Scan Cards** tab.
-2.  **Camera Selection**: In the left panel, select your device from the dropdown.
-3.  **Start/Stop**: Click **Start** to initialize the feed.
+* **A Mac, or Windows or Linux with more patience.** On a Mac recognition uses the text reader that is part of macOS. From the source it also needs the Xcode command line tools (`xcode-select --install`); the packaged app brings the helper along. Accurate reading needs **18 GB of free disk space**, because macOS prepares it once; with less, a simpler reader works and more cards need your confirmation. Windows and Linux use docTR: about three seconds per picture on a fast computer, about 3 GB of memory while scanning, and more cards that you confirm.
+* **A camera** with 1080p or more, near enough that you can read the small set code in the picture. Browsers allow the camera only on `localhost` or over HTTPS.
+* **Even light from the side.** The most common trouble is a lamp reflected on the lower edge of the card, where the set code is.
+* **Card pictures** in `data/images`. A name is accepted only together with the artwork or the printed set code.
 
----
+After an update the first start can take a few minutes while macOS gets text recognition ready. The page says so.
 
-## 3. Workflow Guide
+## What is entered by itself, and what is asked
 
-### A. The "Live Scan" Interface
+A card is ready only if its name, set code, rarity, language and edition are all certain. Everything else goes to Review with the most likely answer first, so often one tap is enough. Nothing is guessed:
 
-The interface is split into two zones:
-*   **Left (Capture)**: The active camera feed and capture controls.
-*   **Right (Staging Gallery)**: The "Recent Scans" list. This is a temporary holding area (persisted to `data/scans/scans_temp.json`) where you review cards before committing them to your main collection.
+* **Several rarities.** The set code does not tell them apart. You choose.
+* **Edition.** "1st Edition" counts only if it was read. A missing line is no proof of an unlimited card: sleeves and light hide it. Say it once for the whole session if all cards are alike.
+* **Language.** A language that is known stays, also when you choose or type a set code with other letters: `LOB-EN001` becomes
+  `LOB-DE001` for a German card. Only the field **Language** changes it.
+* **A set code the catalog does not have** is shown as read and never replaced by a similar one.
+* **The same card again** may be another copy or the same one, moved. A picture cannot tell, so you are asked.
 
-### B. Scanning Process
+## Trouble
 
-#### 1. Preparation
-*   **Target Collection**: Select the destination collection in the top header (e.g., "Main Binder").
-*   **Set Defaults**: Configure the attributes that will apply to *all new scans*:
-    *   **Lang**: Default language (e.g., EN, DE). The scanner will try to detect this, but this serves as a fallback.
-    *   **Cond**: Default condition (e.g., Near Mint).
-    *   **Storage**: (Optional) Assign a default container (e.g., "Binder 1").
+| What you see | What helps |
+|---|---|
+| No card is found | Show the whole card on a plain background of another colour |
+| Many questions about the set code | Go closer, hold still, wait for the focus; move the lamp until the lower edge has no reflection |
+| "Getting text recognition ready" | Wait; it happens once after an update |
+| "A simpler one helps out" | The accurate text reader of macOS does not answer. Scanning goes on with a weaker one, so more cards need your confirmation. It changes back by itself |
+| "More accurate reading needs 18 GB of free disk space" | Make room on the disk. It is looked at again every 30 seconds; nothing is deleted for you |
+| "The scanner is paused" | Text recognition did not answer three times. It is tried again every minute; no picture is lost |
+| Every card is a question, on Windows or Linux | The text reader there (docTR) is slower, and what it reads of the printing is only proposed. The first scan downloads 165 MB |
+| Fewer sure set codes than before | The small print network may be missing. It is made once in the background and needs `python-doctr[torch]` and an internet connection |
 
-#### 2. Capture
-Place the card in the center of the frame.
-*   **Trigger**: Press **SPACEBAR** or click **CAPTURE & SCAN**.
-*   **Freeze Frame**: The video will freeze for a configurable duration (default 1000ms) to confirm the capture.
-*   **Feedback**:
-    *   *Success*: A green notification appears, and the card is added to the right-hand gallery.
-    *   *Ambiguous*: An orange dialog appears asking you to clarify (see below).
-    *   *Failure*: A red notification indicates no match or detection failure.
+**Scan settings → Diagnostics** shows what the scanner is doing. **Read text with** chooses the text reader, for example if
+one does not work on your computer; **Automatic** is right for nearly everybody.
 
-#### 3. Resolving Ambiguity
-The system triggers an **Ambiguity Dialog** if:
-*   **DB Ambiguity**: The detected Set Code (e.g., `LOB-EN001`) exists in the database with multiple rarities (e.g., Ultra Rare vs. Secret Rare) or different artworks.
-*   **Match Ambiguity**: The top two candidates have a Score difference smaller than the **Ambiguity Threshold**.
+**Scan lab** (System → Settings) puts one picture through the scanner and shows each step, what every text reader sees, and how
+long it takes. Nothing there changes your collection.
 
-**Action**: Click the correct card from the list. If the correct card is missing (e.g., OCR misread `LOB` as `L0B`), you can dismiss and rescan.
+## From another program
 
-#### 4. Managing "Recent Scans"
-This gallery supports bulk operations similar to the main storage views.
-*   **Right-Click**: Decrement quantity by 1 (removes card if qty becomes 0).
-*   **Tooltip**: Hover over any card to fetch and display the high-resolution artwork from the local cache or API.
-*   **Edit**: Click a card to open the **Single Card View** editor.
-*   **Undo**: Reverts the last action.
-    *   *Logic*: It compares the timestamp of the last "Recent Scan" change vs. the last "Target Collection" change. It effectively undoes whichever happened last.
-*   **Batch Update**:
-    1.  In the gallery header, check the properties to update (Lang, Cond, Storage).
-    2.  Click **UPDATE**.
-    3.  The system applies the *current defaults* from the top header to *all filtered cards* in the list.
+One photo can be sent to `POST /api/v1/scan`, see [REST API](API.md#photo-scan).
 
-#### 5. Commit
-Click **COMMIT** to move all cards from "Recent Scans" to your **Target Collection**. This action clears the staging area.
+## Private field recording on a development Mac
 
----
+For developers, on the page **Scan lab** (`/scan/lab`, a session or key with the scope `admin`). It is off until the
+private folder exists on the computer that runs the scanner: `mkdir -m 700 ~/.openyugi-field-preview` (macOS and Linux
+only). Open the camera there; browsers allow it only with https or on the computer itself.
 
-## 4. Technical Deep Dive: The Matching Algorithm
+* **Take picture** asks the scanner about the present picture. During a recording the picture and the answer are kept
+  with it.
+* **Share picture** keeps the present picture in `latest.json`, about twice a second, for up to 60 minutes. It is
+  removed when you stop, when the page is closed, and when no new one arrives for 15 seconds.
+  It also ends with the camera. The camera and the sharing start only when somebody presses for it: not after
+  switching off and on, plugging in, sleep or a lost connection.
+* **Record** saves the video of the camera, without sound. Aim for 1080p at 15 to 30 pictures a second and keep private
+  things out of view. In the background a browser can slow the video down.
+* **Stop recording** sends what still waits, and then says **Saved**. Leaving the page does the same; closing the tab,
+  a full disk or a minute without connection leave an incomplete recording with `camera.partial`.
 
-The scanner uses a weighted scoring system to rank database candidates against the OCR results. A score > 30 is required for a match.
+**Record** and **Share picture** are also on the scan page, in the scan settings under **Diagnostics**. Such a recording
+has every picture the hands-free scanner took or that was sent by hand, and what became of it: the card, or the reason why
+it was turned down.
 
-| Factor | Points | Description |
-| :--- | :--- | :--- |
-| **Exact Set Code** | **+80** | OCR matches DB exactly (e.g., `MRD-EN001`). |
-| **Normalized Code** | **+75** | Region-agnostic match (e.g., OCR sees `MRD-DE001`, DB has `MRD-EN001`). |
-| **Name Match** | **+50** | Exact name match (normalized). |
-| **Partial Name** | **+25** | Partial string match on name. |
-| **Passcode** | **+45** | 8-digit code at bottom-left matches exactly. |
-| **Art Match** | **+40** | Artwork matches a specific variant image ID. |
-| **Card Type** | **+10** | "Spell"/"Trap" keyword matches card type. |
-| **Stats** | **+15** (x2) | ATK and/or DEF values match. |
+One recording runs at a time for up to 30 minutes. Budget 4 Mbit/s for the video
+plus transfer overhead and scan JPEGs. Recording can end sooner at 2 GiB per run,
+4 GiB across runs, or 1 GiB remaining disk space. Excess buffering stops recording
+instead of delaying the scanner. Runs stay in
+`~/.openyugi-field-preview/recordings/<session>/` until manually removed. Files
+are private to the Mac user. Removing the preview or stopping preview sharing
+does not delete recordings.
 
-**Virtual Candidates**: If the scanner finds a "Normalized Match" (e.g., German card scanned, only English in DB), it injects a "Virtual Candidate" with the scanned Set Code (`MRD-DE...`) and gives it a score boost (+12) to ensure it appears as the top result, allowing you to add the localized variant to your DB automatically.
+The lab also shows the last 50 decisions about camera pictures and the last 50 lines of the scanner's log. Both are only
+in memory.
 
----
+### Inspect and replay a run
 
-## 5. Advanced Configuration (Debug Lab)
+The unrotated stream is in `camera.webm` or `camera.mp4`. In `events.jsonl`,
+`start` and `chunk` include dimensions, scanner rotation and, when available,
+source fps, displayed fps and encoder timecode. Displayed fps measures browser
+playback and can drop in a hidden tab. Check encoded frames with
+`ffprobe -count_frames -show_streams camera.webm`. Multiple transport chunks can
+share one video blob timestamp. Use `browser_ms` minus the start value to align
+captures, `previous_ms` for the preceding JPEG, and `epoch_ms` for the client wall
+clock. Server timestamps and gate times are Unix seconds.
 
-The **Debug Lab** tab exposes the internal parameters of the pipeline.
-
-### A. Preprocessing Modes
-Controls how the system finds the card in the video frame.
-1.  **Classic (Default)**: Uses OpenCV Contour detection. Fast. Requires a dark background.
-2.  **Classic (White BG)**: Uses inverted thresholding. Optimized for white paper/mats.
-3.  **YOLO / YOLOv26**: Uses a Neural Network (`yolov8n-obb` or `yolo26l-obb`) to detect the card.
-    *   *Pros*: Extremely robust. Ignores background clutter. Handles partial occlusion.
-    *   *Cons*: Slower (requires GPU for smooth performance).
-
-### B. OCR Engines
-1.  **EasyOCR**:
-    *   *Speed*: Fast.
-    *   *Accuracy*: Good for Set Codes, decent for names.
-2.  **DocTR**:
-    *   *Speed*: Slow (1-2s per scan).
-    *   *Accuracy*: Excellent. Handles non-English characters and small text significantly better.
-
-### C. Thresholds
-*   **Ambiguity Threshold (Default: 10.0)**:
-    *   The "Safety Zone" score difference.
-    *   *Example*: Candidate A (Score 85), Candidate B (Score 80). Diff is 5. Since 5 < 10, the system flags this as ambiguous and asks the user.
-    *   *Tuning*: Lower this value if you want fewer dialogs (but more risk of wrong auto-selection).
-*   **Art Match Threshold (Default: 0.42)**:
-    *   Minimum Cosine Similarity (0.0 - 1.0) required to consider an image a match.
-    *   *Note*: Requires "Index Images" to be run once to build the `art_index_yolo.pkl` from your `data/images` folder.
-
-### D. Visualizations
-*   **Latest Capture**: The raw frame passed to the pipeline.
-*   **Perspective Warp**: The rectified "top-down" view of the card used for OCR.
-*   **Regions of Interest (ROI)**: Boxes showing where the scanner looked for Set ID, Name, and Art.
-
----
-
-## 6. Troubleshooting
-
-### "No Match Found"
-*   **Cause**: OCR failed to read the Set Code AND Name.
-*   **Fix**:
-    *   Check lighting. Glare on the Set ID is the #1 cause of failure.
-    *   Try **DocTR** engine in Debug Lab.
-    *   Ensure the card is oriented correctly (text right-side up).
-
-### "Scanner is Stuck / Frozen"
-*   **Cause**: The backend worker thread might have crashed or paused.
-*   **Fix**:
-    *   Click **Stop** then **Start** in the Live Scan tab.
-    *   Check the console logs for error tracebacks.
-
-### "Wrong Rarity Detected"
-*   **Cause**: Visual rarity detection (Common vs Foil) is based on pixel brightness variance and specific color thresholds (Gold/Silver).
-*   **Fix**: This is heuristic-only. Always verify the rarity in the Ambiguity Dialog or Recent Scans list.
-
-### "Art Match Not Working"
-*   **Cause**: The index is empty or the image isn't in `data/images`.
-*   **Fix**:
-    1.  Go to **Debug Lab**.
-    2.  Click **Index Images** (Purple button).
-    3.  Wait for the logs to show "Art Index complete".
+An `attempt` is a picture the scanner was asked about. One that was turned down has the
+reason; recordings of the old scan page also have the frame before.
+Join to `result` by `attempt_id` and `request_id`. Results can arrive after the
+video ends. These are recognition outputs, not the final collection edits.
+The optional `finish` object records visual signals, suggestions and the reason
+separately from the scanner's rarity. It excludes the full OCR response.
