@@ -197,7 +197,12 @@ async function structureDeck(page: Page, name: string, failsFirst: boolean) {
   await addAll(page, page.viewportSize()!.width < 700 ? "Add a structure deck" : "Structure deck");
   const window = dialog(page, "Add a structure deck");
   await window.getByRole("combobox", { name: "Deck" }).fill("lantern");
-  await page.getByRole("option", { name: /Lantern Strike/ }).click();
+  // While the wall behind the window is still being drawn, a press can get lost: the list stays open, and a second one does it.
+  const option = page.getByRole("option", { name: /Lantern Strike/ });
+  await expect(async () => {
+    if (await option.isVisible()) await option.click({ timeout: 2_000 });
+    await expect(option).toBeHidden({ timeout: 2_000 });
+  }).toPass();
   return { file, window };
 }
 
