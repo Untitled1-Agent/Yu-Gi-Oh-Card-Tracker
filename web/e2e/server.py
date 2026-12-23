@@ -95,6 +95,46 @@ def _ask(name: str, kinds: str, card: int = 1200) -> int:
     return len(asked)
 
 
+def _watch() -> None:
+    """Only for a test run: when the server gives no answer, says where every thread stands, and ends it."""
+    import threading
+    import time
+    import traceback
+    import urllib.error
+    import urllib.request
+
+    def answers() -> bool:
+        try:
+            urllib.request.urlopen(f"http://{HOST}:{PORT}/api/v1/session", timeout=10).read()
+        except urllib.error.HTTPError:
+            return True
+        except Exception as error:
+            print(f"WATCH no answer: {error!r}", file=sys.stderr, flush=True)
+            return False
+        return True
+
+    def dump() -> None:
+        names = {thread.ident: thread.name for thread in threading.enumerate()}
+        for ident, frame in sys._current_frames().items():
+            text = "".join(traceback.format_stack(frame)[-22:]).replace(str(WEB.parent), "")
+            print(f"WATCH thread {names.get(ident)} {ident}\n{text}", file=sys.stderr, flush=True)
+
+    def run() -> None:
+        time.sleep(15)
+        while True:
+            time.sleep(1)
+            if answers() or answers():
+                continue
+            dump()
+            time.sleep(8)
+            print("WATCH once more", file=sys.stderr, flush=True)
+            if not answers():
+                dump()
+                os._exit(3)
+
+    threading.Thread(target=run, name="watch", daemon=True).start()
+
+
 def main() -> None:
     for name in [name for name in os.environ if name.startswith("OPENYUGI_")]:
         del os.environ[name]
@@ -144,6 +184,7 @@ def main() -> None:
         # The requests of the tests themselves use a connection again without looking whether the server closes it just then
         # (after 5 s), and fail with "socket hang up". What the page does when an answer is lost is tested in cards.spec.
         config = server_config(app, host=HOST, port=PORT, log_level="warning", timeout_keep_alive=int(os.environ.get("KEEP_ALIVE", "300")))
+        _watch()
         GracefulServer(config).run()
         os.chdir("/")
 
