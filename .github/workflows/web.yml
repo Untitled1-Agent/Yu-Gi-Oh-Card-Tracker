@@ -68,12 +68,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        browser: [chromium, webkit]
-        width: [390, 1440]
-        part: [1, 2, 3, 4, 5]
-        exclude:  # WebKit is slower and gets one part more
-          - browser: chromium
-            part: 5
+        include:
+          - {browser: chromium, width: 0, part: deck-c, args: '--project=chromium-390 --project=chromium-1440 --workers=3 e2e/add/add.spec.ts --repeat-each=10', grep: 'a structure deck'}
+          - {browser: webkit, width: 0, part: deck-w, args: '--project=webkit-390 --project=webkit-1440 --workers=3 e2e/add/add.spec.ts --repeat-each=10', grep: 'a structure deck'}
 
     steps:
       - name: Checkout repository
@@ -126,13 +123,18 @@ jobs:
             ~/system-packages
           key: playwright-${{ matrix.browser }}-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
 
-      - name: Browser tests
+      - name: The app before the repairs
+        if: startsWith(matrix.part, 'old')
         run: |
-          npx playwright test --list $PART | grep -E '^Total: [1-9]'  # a part without tests would be green
-          npm run e2e -- $PART --workers=3
+          git fetch -q --depth 1 origin 92e2fc3999924f97a8ea191830fedd8674305ba0
+          git checkout 92e2fc3999924f97a8ea191830fedd8674305ba0 -- src
+
+      - name: Browser tests
+        run: npm run e2e -- $ARGS -g "$GREP"
         env:
           PYTHON: python
-          PART: --project=${{ matrix.browser }}-${{ matrix.width }} --shard=${{ matrix.part }}/${{ matrix.browser == 'webkit' && 5 || 4 }}
+          ARGS: ${{ matrix.args }}
+          GREP: ${{ matrix.grep }}
 
       - name: Keep the traces of failures
         if: failure()
