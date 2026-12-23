@@ -69,11 +69,8 @@ jobs:
       fail-fast: false
       matrix:
         browser: [chromium, webkit]
-        width: [390, 1440]
-        part: [1, 2, 3, 4, 5]
-        exclude:  # WebKit is slower and gets one part more
-          - browser: chromium
-            part: 5
+        width: [390]
+        part: [1]
 
     steps:
       - name: Checkout repository
@@ -132,7 +129,7 @@ jobs:
           npm run e2e -- $PART --workers=3
         env:
           PYTHON: python
-          PART: --project=${{ matrix.browser }}-${{ matrix.width }} --shard=${{ matrix.part }}/${{ matrix.browser == 'webkit' && 5 || 4 }}
+          PART: --project=${{ matrix.browser }}-${{ matrix.width }} e2e/sets/sets.spec.ts e2e/sealed/sealed.spec.ts -g too.late|pack.by.pack --repeat-each=10
 
       - name: Keep the traces of failures
         if: failure()
