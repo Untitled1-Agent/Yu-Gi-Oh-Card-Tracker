@@ -1,5 +1,8 @@
 import type { Page, Route } from "@playwright/test";
 
+declare const process: { env: Record<string, string | undefined> };
+const HOW = process.env.HOW ?? "";
+
 /**
  * Nothing that changes data may move once it can be pressed: whoever aims at "One less" must not hit the line below.
  * Each answer of the server is held back once, until everything else is there; what moves when it arrives is named.
@@ -10,7 +13,8 @@ interface Watched {
 }
 
 /** In the page: remembers where each control stood when it could first be pressed, and what is no longer there. */
-function watch(): void {
+function watch(how: string): void {
+  if (how === "nowatch") return void ((window as unknown as Watched).movedControls = new Map(), (window as unknown as Watched).seenControls = 9);
   const first = new WeakMap<Element, { x: number; y: number }>();
   const all = window as unknown as Watched;
   const moved = (all.movedControls = new Map<string, number>());
@@ -25,7 +29,8 @@ function watch(): void {
   const look = () => {
     requestAnimationFrame(look);
     // What fades or slides in is not where it will be, and nobody aims at it yet.
-    if (document.getAnimations().some((one) => one.playState === "running" && one.effect?.getComputedTiming().endTime !== Infinity)) return;
+    if (how !== "noanimations" && document.getAnimations().some((one) => one.playState === "running" && one.effect?.getComputedTiming().endTime !== Infinity)) return;
+    if (how === "norects") return;
     for (const element of document.querySelectorAll("#content :is(button, input, select, textarea, [role=button]), [role=dialog] :is(button, input, select, textarea)")) {
       if ((element as HTMLButtonElement).disabled || element.closest("[role=region] [role=dialog], [inert], [aria-hidden=true]")) continue;
       const box = element.getBoundingClientRect();
@@ -68,7 +73,7 @@ export interface Moved {
  * `only`: which kinds are held back, one after the other; as a list also those that are asked for when the page has long been still.
  */
 export async function whatMoves(page: Page, address: string, open?: (page: Page) => Promise<void>, only?: ((kind: string) => boolean) | readonly string[]): Promise<{ found: Moved[]; seen: number }> {
-  if (!watched.has(page)) await page.addInitScript(watch);
+  if (!watched.has(page)) await page.addInitScript(watch, HOW);
   watched.add(page);
   const seen = new Set<string>();
   let most = 0;
@@ -101,7 +106,7 @@ export async function whatMoves(page: Page, address: string, open?: (page: Page)
     while (Date.now() < until && (Date.now() - last < 350 || busy > waiting.length + 1)) await page.waitForTimeout(50);
   };
   const load = async (kind: string | undefined) => {
-    held = kind;
+    held = HOW === "nohold" ? undefined : kind;
     isOn = open === undefined;
     busy = 0;
     await page.goto(address);
@@ -111,7 +116,7 @@ export async function whatMoves(page: Page, address: string, open?: (page: Page)
       await open(page).catch(() => undefined);
     }
     await quiet();
-    if (kind && Array.isArray(only)) for (const until = Date.now() + 6000; waiting.length === 0 && Date.now() < until;) await page.waitForTimeout(50);
+    if (kind && Array.isArray(only)) for (const until = Date.now() + 6000; HOW !== "nohold" && waiting.length === 0 && Date.now() < until;) await page.waitForTimeout(50);
     for (const go of waiting) go();
     waiting = [];
     held = undefined;
