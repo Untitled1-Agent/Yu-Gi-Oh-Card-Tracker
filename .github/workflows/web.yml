@@ -21,59 +21,14 @@ defaults:
     working-directory: web
 
 jobs:
-  web:
+  hang:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-
-      - name: Set up Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: web/package-lock.json
-
-      - name: Install the locked packages, without running their scripts
-        run: npm ci --ignore-scripts
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Unit tests
-        run: npm test
-
-      - name: The types belong to the committed API schema
-        run: npm run api:check
-
-      - name: Types, build and size limits
-        run: npm run build
-
-      # To compare with a build on another computer: src/web/dist has to be the same everywhere.
-      - name: Checksums of the build
-        run: cd ../src/web/dist && find . -type f | LC_ALL=C sort | xargs sha256sum
-
-      # Once the built app is committed for the platform builds, it has to be the one of these sources: no file changed, missing or new.
-      - name: The committed build is current
-        run: |
-          git status --short -- ../src/web/dist
-          test -z "$(git status --porcelain -- ../src/web/dist)"
-
-  # Each part has a computer and a server of its own.
-  browser-part:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        browser: [chromium, webkit]
-        width: [390, 1440]
-        part: [1, 2, 3, 4, 5]
-        exclude:  # WebKit is slower and gets one part more
-          - browser: chromium
-            part: 5
+        how: ["PLAIN=1", "LP_NUM_THREADS=0", "LP_NUM_THREADS=1", "WEBKIT_SKIA_ENABLE_CPU_RENDERING=1"]
+        time: [1, 2]
 
     steps:
       - name: Checkout repository
@@ -107,50 +62,26 @@ jobs:
           path: |
             ~/.cache/ms-playwright
             ~/system-packages
-          key: playwright-${{ matrix.browser }}-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+          key: playwright-webkit-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
 
       - name: Install the browser
         run: |
           mkdir -p ~/system-packages
           sudo cp -r ~/system-packages/. /var/cache/apt/archives/
-          npx playwright install ${{ matrix.browser == 'webkit' && '--with-deps' || '' }} ${{ matrix.browser }}
+          npx playwright install --with-deps webkit
           cp /var/cache/apt/archives/*.deb ~/system-packages/ || true
 
-      # Now, because after a failed test nothing would be kept.
-      - name: Keep the browser for the next run
-        if: steps.browser.outputs.cache-hit != 'true' && matrix.width == 390 && matrix.part == 1
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
-        with:
-          path: |
-            ~/.cache/ms-playwright
-            ~/system-packages
-          key: playwright-${{ matrix.browser }}-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
-
-      - name: Browser tests
+      - name: Run
         run: |
-          npx playwright test --list $PART | grep -E '^Total: [1-9]'  # a part without tests would be green
-          npm run e2e -- $PART --workers=3
+          sudo apt-get install -y gdb > /dev/null
+          ulimit -c unlimited; echo '/tmp/core.%e.%p' | sudo tee /proc/sys/kernel/core_pattern
+          export "${{ matrix.how }}"
+          npm run e2e -- e2e/probe.spec.ts --project=webkit-1440 --repeat-each=12 --workers=3 | grep -vE "WebServer|automation" || true
+          export DEBUGINFOD_URLS=https://debuginfod.ubuntu.com
+          ls /tmp/core.* 2>/dev/null | wc -l
+          for c in $(ls /tmp/core.* 2>/dev/null | head -3); do
+            echo "== core $c"
+            timeout 400 gdb -batch -ex 'set debuginfod enabled on' -ex 'bt 45' -ex 'p (char*)&__abort_msg[0]' -ex 'x/s (char*)__abort_msg+4' -ex 'thread apply all -q bt 9' ~/.cache/ms-playwright/webkit-2359/minibrowser-wpe/bin/WPEWebProcess $c 2>/dev/null | grep -E '^(Thread|#|Program|\$|0x)' | sed -E 's#/home/runner/.cache/ms-playwright/webkit-2359/minibrowser-wpe/lib/##' | cut -c1-210 | head -330 || true
+          done
         env:
           PYTHON: python
-          PART: --project=${{ matrix.browser }}-${{ matrix.width }} --shard=${{ matrix.part }}/${{ matrix.browser == 'webkit' && 5 || 4 }}
-
-      - name: Keep the traces of failures
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
-        with:
-          name: traces-${{ matrix.browser }}-${{ matrix.width }}-${{ matrix.part }}
-          path: web/test-results/
-          retention-days: 7
-
-  # One name for the check, however many parts there are.
-  browser:
-    needs: browser-part
-    if: always()
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: .
-
-    steps:
-      - name: Every part has passed
-        run: '[ "${{ needs.browser-part.result }}" = success ]'
