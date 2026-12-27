@@ -1,0 +1,1 @@
+import{Tt as e}from"./1l1bsUaQ.js";function t(t){return e(19)?t:t?`true`:void 0}export{t};
